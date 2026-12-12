@@ -20,6 +20,9 @@ const state = {
   totalUnread: 0,
   presence: [], // live typing/thinking rows for the open project
   presenceSignature: "",
+  messagesById: {}, // id -> message (open channel, for actions/reply)
+  messagesSignature: "",
+  replyTo: null, // message being replied to, or null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -664,6 +667,7 @@ async function loadChannels() {
 
 async function openChannel(channelId) {
   state.channelId = channelId;
+  setReplyTo(null);
   const channel = state.channels.find((c) => c.id === channelId);
   if (channel) {
     $("chat-title").textContent = `#${channel.name}`;
@@ -725,7 +729,30 @@ function messageNode(message, animate) {
   const clickable = message.author_type === "agent";
   const profile = profileFor(message.author_name, message.author_type);
   const div = document.createElement("div");
-  div.className = "message" + (mine ? " mine" : "") + (animate ? " enter" : "");
+  div.className = "message" + (mine ? " mine" : "") + (animate ? " enter" : "")
+    + (message.deleted ? " deleted" : "");
+  div.dataset.messageId = message.id;
+  const quote = message.reply
+    ? `<button type="button" class="reply-quote" data-quote-target="${message.reply.id}"
+         title="Jump to the original message">
+         <span class="reply-quote-author" style="color:${profileFor(message.reply.author_name, message.reply.author_type).text}">${escapeHtml(message.reply.author_name || "")}</span>
+         <span class="reply-quote-snippet">${escapeHtml(message.reply.snippet || "")}</span>
+       </button>`
+    : "";
+  const edited = message.edited_at && !message.deleted
+    ? `<span class="edited-label">(edited)</span>` : "";
+  const bodyHtml = message.deleted
+    ? `<span class="deleted-text">message deleted</span>`
+    : renderBody(message.body);
+  // Hover action pill (copy / reply / edit / delete), like Muse
+  // chat. Edit only own human messages; delete any (human admin).
+  const actions = message.deleted ? "" : `
+    <div class="message-actions" role="group" aria-label="Message actions">
+      <button type="button" data-action="copy" title="Copy message" aria-label="Copy message">⧉</button>
+      <button type="button" data-action="reply" title="Reply" aria-label="Reply">↩</button>
+      ${mine ? `<button type="button" data-action="edit" title="Edit message" aria-label="Edit message">✎</button>` : ""}
+      <button type="button" data-action="delete" class="danger" title="Delete message" aria-label="Delete message">🗑</button>
+    </div>`;
   div.innerHTML = `
     ${avatarHtml(message.author_name, message.author_type, clickable)}
     <div class="bubble-wrap">
@@ -733,12 +760,132 @@ function messageNode(message, animate) {
         <span class="author${clickable ? " clickable" : ""}" style="color:${profile.text}"
           ${clickable ? `data-mention="${escapeAttr(message.author_name)}" title="Mention @${escapeAttr(message.author_name)}"` : ""}
         >${escapeHtml(message.author_name)}</span>
-        <span class="time">${formatTime(message.created_at)}</span>
+        <span class="time">${formatTime(message.created_at)}</span>${edited}
       </div>
-      <div class="bubble">${renderBody(message.body)}</div>
-    </div>`;
+      <div class="bubble">${quote}<div class="message-body">${bodyHtml}</div></div>
+    </div>${actions}`;
+  // Long-press reveals the action pill on touch screens.
+  let pressTimer = null;
+  div.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "touch") return;
+    pressTimer = setTimeout(() => {
+      messagesBox.querySelectorAll(".message.actions-open")
+        .forEach((node) => node.classList.remove("actions-open"));
+      div.classList.add("actions-open");
+    }, 550);
+  });
+  for (const eventName of ["pointerup", "pointercancel", "pointerleave"]) {
+    div.addEventListener(eventName, () => clearTimeout(pressTimer));
+  }
   return div;
 }
+
+// ------------------------------------------------------- message actions
+function setReplyTo(message) {
+  state.replyTo = message;
+  const bar = $("reply-bar");
+  if (!message) {
+    bar.classList.add("hidden");
+    $("reply-bar-text").textContent = "";
+    return;
+  }
+  const snippet = String(message.body || "").replace(/\s+/g, " ").slice(0, 90);
+  $("reply-bar-text").textContent = `↩ Replying to ${message.author_name}: ${snippet}`;
+  bar.classList.remove("hidden");
+  input.focus();
+}
+$("reply-cancel").onclick = () => setReplyTo(null);
+
+async function copyMessage(message) {
+  try {
+    await navigator.clipboard.writeText(message.body || "");
+  } catch (_) {
+    const helper = document.createElement("textarea");
+    helper.value = message.body || "";
+    document.body.appendChild(helper);
+    helper.select();
+    document.execCommand("copy");
+    helper.remove();
+  }
+  showToast("Message copied");
+}
+
+function startEditMessage(message, node) {
+  const bubble = node.querySelector(".bubble");
+  const bodyNode = node.querySelector(".message-body");
+  if (!bubble || !bodyNode || node.querySelector(".edit-box")) return;
+  const original = bodyNode.innerHTML;
+  const box = document.createElement("div");
+  box.className = "edit-box";
+  box.innerHTML = `
+    <textarea class="edit-input" rows="3"></textarea>
+    <div class="edit-actions">
+      <button type="button" class="edit-cancel">Cancel</button>
+      <button type="button" class="edit-save">Save</button>
+    </div>`;
+  bodyNode.replaceWith(box);
+  const editor = box.querySelector(".edit-input");
+  editor.value = message.body || "";
+  editor.focus();
+  editor.setSelectionRange(editor.value.length, editor.value.length);
+  box.querySelector(".edit-cancel").onclick = () => {
+    const restored = document.createElement("div");
+    restored.className = "message-body";
+    restored.innerHTML = original;
+    box.replaceWith(restored);
+  };
+  box.querySelector(".edit-save").onclick = async () => {
+    const text = editor.value.trim();
+    if (!text) return showToast("Message is empty");
+    try {
+      await api(`/api/messages/${message.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ body: text }),
+      });
+      state.messagesSignature = "";
+      await loadMessages();
+    } catch (error) { showToast(error.message); }
+  };
+}
+
+async function deleteMessage(message) {
+  const values = await askForm("Delete this message?", [], "Delete", {
+    danger: true,
+    note: "A “message deleted” tombstone stays so reply quotes keep their place.",
+  });
+  if (!values) return;
+  try {
+    await api(`/api/messages/${message.id}`, { method: "DELETE" });
+    if (state.replyTo?.id === message.id) setReplyTo(null);
+    state.messagesSignature = "";
+    await loadMessages();
+  } catch (error) { showToast(error.message); }
+}
+
+messagesBox.addEventListener("click", (event) => {
+  const quote = event.target.closest("[data-quote-target]");
+  if (quote) {
+    const target = messagesBox.querySelector(
+      `[data-message-id="${quote.dataset.quoteTarget}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.remove("flash");
+      void target.offsetWidth; // restart the highlight animation
+      target.classList.add("flash");
+    }
+    return;
+  }
+  const button = event.target.closest(".message-actions button[data-action]");
+  if (!button) return;
+  const node = button.closest(".message");
+  const message = state.messagesById[node?.dataset.messageId];
+  if (!message) return;
+  node.classList.remove("actions-open");
+  if (button.dataset.action === "copy") copyMessage(message);
+  else if (button.dataset.action === "reply") setReplyTo(message);
+  else if (button.dataset.action === "edit") startEditMessage(message, node);
+  else if (button.dataset.action === "delete") deleteMessage(message);
+});
 
 function nearBottom() {
   return messagesBox.scrollHeight - messagesBox.scrollTop - messagesBox.clientHeight < 140;
@@ -783,8 +930,19 @@ async function loadMessages(force = false, ownSend = false) {
   const messages = await api(`/api/channels/${channelId}/messages`);
   if (channelId !== state.channelId) return; // user switched meanwhile
 
-  const fullRender = force || state.renderedChannelId !== channelId;
+  state.messagesById = Object.fromEntries(messages.map((m) => [m.id, m]));
+  const signature = JSON.stringify(messages.map((m) => [
+    m.id, m.body, m.edited_at, m.deleted, m.reply_to_id,
+  ]));
+  const changedExisting = signature !== state.messagesSignature
+    && state.renderedChannelId === channelId
+    && messages.some((m) => m.id <= state.lastRenderedMessageId
+      && state.messagesSignature !== "");
+  const fullRender = force || state.renderedChannelId !== channelId || changedExisting;
   if (fullRender) {
+    const keepScroll = changedExisting && !force;
+    const wasNearBottom = nearBottom();
+    const scrollTop = messagesBox.scrollTop;
     messagesBox.innerHTML = "";
     if (messages.length === 0) {
       messagesBox.innerHTML = '<div class="empty-note">No messages yet. Say hello to your squad.</div>';
@@ -793,12 +951,15 @@ async function loadMessages(force = false, ownSend = false) {
     }
     state.renderedChannelId = channelId;
     state.lastRenderedMessageId = messages.length ? messages[messages.length - 1].id : 0;
+    state.messagesSignature = signature;
     renderPresence();
-    scrollToBottom(false);
+    if (keepScroll && !wasNearBottom) messagesBox.scrollTop = scrollTop;
+    else scrollToBottom(false);
     return;
   }
 
   const fresh = messages.filter((m) => m.id > state.lastRenderedMessageId);
+  state.messagesSignature = signature;
   if (fresh.length === 0) return;
   const wasNearBottom = nearBottom();
   messagesBox.querySelector(".empty-note")?.remove();
@@ -820,11 +981,13 @@ $("message-form").onsubmit = async (event) => {
   input.value = "";
   autoResizeComposer();
   closeMentionDropdown();
+  const replyToId = state.replyTo?.id || null;
   try {
     await api(`/api/channels/${state.channelId}/messages`, {
       method: "POST",
-      body: JSON.stringify({ body }),
+      body: JSON.stringify({ body, reply_to_id: replyToId }),
     });
+    setReplyTo(null);
     await loadMessages(false, true);
     await refreshChannels(); // own message never counts as unread
     // Catch an API assistant's thinking bubble quickly, then the
@@ -1237,24 +1400,27 @@ function renderAgents() {
         ? `API assistant · ${agent.api_model || ""}`
         : lastSeenText(agent.last_seen_at))
       + wokenText(agent.last_woken_at);
+    // Card layout: avatar | name+badge / seen text, with a reserved
+    // actions row underneath (bell / edit / delete + member tag).
+    // The row always occupies its space; hover only fades the
+    // buttons in, so nothing shifts or dangles.
     div.innerHTML = `
       <div class="avatar-wrap">
         ${avatarHtml(agent.name, "agent", agent.member)}
         <span class="status-dot ${agent.thinking || agent.typing ? "online" : statusOf(agent.last_seen_at)}"></span>
       </div>
-      <div class="agent-info">
-        <span class="agent-name" style="color:${profile.text}"
-          ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
-        >${escapeHtml(agent.name)}</span><span class="api-tag wake-${method.toLowerCase()}" title="Wake method: ${method}">${method}</span>
+      <div class="agent-main">
+        <div class="agent-name-row">
+          <span class="agent-name" style="color:${profile.text}"
+            ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
+          >${escapeHtml(agent.name)}</span>
+          <span class="api-tag wake-${method.toLowerCase()}" title="Wake method: ${method}">${method}</span>
+          ${unread > 0 ? `<span class="unread-badge agent-unread" aria-label="${unread} unread from ${escapeAttr(agent.name)}">${unread > 99 ? "99+" : unread}</span>` : ""}
+        </div>
         <span class="agent-seen${agent.thinking || agent.typing ? " thinking" : ""}">${escapeHtml(seenText)}</span>
-      </div>`;
-    if (unread > 0) {
-      const badge = document.createElement("span");
-      badge.className = "unread-badge agent-unread";
-      badge.textContent = unread > 99 ? "99+" : String(unread);
-      badge.setAttribute("aria-label", `${unread} unread from ${agent.name}`);
-      div.appendChild(badge);
-    }
+      </div>
+      <div class="agent-actions"></div>`;
+    const actions = div.querySelector(".agent-actions");
     if (agent.member) {
       const bell = document.createElement("button");
       bell.className = "agent-icon-btn wake-btn";
@@ -1264,31 +1430,29 @@ function renderAgents() {
         : `Wake ${agent.name} (${method})`;
       bell.setAttribute("aria-label", `Wake ${agent.name}`);
       bell.onclick = () => wakeAgents(agent.id);
-      div.appendChild(bell);
+      actions.appendChild(bell);
     }
-    {
-      const edit = document.createElement("button");
-      edit.className = "agent-icon-btn";
-      edit.textContent = "✎";
-      edit.title = isApi
-        ? `Edit ${agent.name} (model / key)`
-        : `Edit ${agent.name} (wake email)`;
-      edit.setAttribute("aria-label", `Edit agent ${agent.name}`);
-      edit.onclick = () => openAgentDialog(agent);
-      div.appendChild(edit);
-    }
+    const edit = document.createElement("button");
+    edit.className = "agent-icon-btn";
+    edit.textContent = "✎";
+    edit.title = isApi
+      ? `Edit ${agent.name} (model / key)`
+      : `Edit ${agent.name} (wake email)`;
+    edit.setAttribute("aria-label", `Edit agent ${agent.name}`);
+    edit.onclick = () => openAgentDialog(agent);
+    actions.appendChild(edit);
     const del = document.createElement("button");
     del.className = "agent-icon-btn danger";
     del.textContent = "🗑";
     del.title = `Delete ${agent.name}`;
     del.setAttribute("aria-label", `Delete agent ${agent.name}`);
     del.onclick = () => deleteAgent(agent);
-    div.appendChild(del);
+    actions.appendChild(del);
     if (agent.member) {
       const tag = document.createElement("span");
       tag.className = "member-tag";
       tag.textContent = "in project";
-      div.appendChild(tag);
+      actions.appendChild(tag);
     } else {
       const add = document.createElement("button");
       add.className = "add-btn";
@@ -1302,7 +1466,7 @@ function renderAgents() {
           await loadAgents();
         } catch (error) { showToast(error.message); }
       };
-      div.appendChild(add);
+      actions.appendChild(add);
     }
     list.appendChild(div);
   }

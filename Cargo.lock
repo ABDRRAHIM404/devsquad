@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "devsquad"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "rusqlite",
  "rustls",

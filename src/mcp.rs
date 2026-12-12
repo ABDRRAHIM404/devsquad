@@ -125,14 +125,36 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "post_message",
-            "description": "Post a message to a channel as yourself.",
+            "description": "Post a message to a channel as yourself. Pass reply_to_id to reply to a message: it quotes the parent and auto-mentions its author if they are an agent (replying works like tagging).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "channel_id": { "type": "integer" },
-                    "body": { "type": "string" }
+                    "body": { "type": "string" },
+                    "reply_to_id": { "type": "integer", "description": "Optional message id in the same channel to reply to." }
                 },
                 "required": ["channel_id", "body"]
+            }
+        },
+        {
+            "name": "edit_message",
+            "description": "Edit one of your OWN messages. You cannot edit anyone else's messages.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "integer" },
+                    "body": { "type": "string" }
+                },
+                "required": ["message_id", "body"]
+            }
+        },
+        {
+            "name": "delete_message",
+            "description": "Delete one of your OWN messages (soft delete: a 'message deleted' tombstone stays so reply quotes keep their place).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "message_id": { "type": "integer" } },
+                "required": ["message_id"]
             }
         },
         {
@@ -245,9 +267,32 @@ fn call_tool(
             let project_id = db::project_of_channel(conn, channel_id)?
                 .ok_or_else(|| format!("channel {channel_id} not found"))?;
             require_access(conn, agent_id, project_id)?;
-            let message_id = db::post_message(conn, channel_id, "agent", agent_name, body)?;
-            assistant::on_message(channel_id, "agent", agent_name, body);
+            let reply_to_id = args.get("reply_to_id").and_then(Value::as_i64);
+            let (message_id, final_body) =
+                db::post_message_reply(conn, channel_id, "agent", agent_name, body, reply_to_id)?;
+            assistant::on_message(channel_id, "agent", agent_name, &final_body);
             Ok(json!({ "message_id": message_id }))
+        }
+        "edit_message" => {
+            let message_id = arg_i64(args, "message_id")?;
+            let body = arg_str(args, "body")?;
+            let (channel_id, ..) = db::message_meta(conn, message_id)?
+                .ok_or_else(|| format!("message {message_id} not found"))?;
+            let project_id = db::project_of_channel(conn, channel_id)?
+                .ok_or_else(|| format!("channel {channel_id} not found"))?;
+            require_access(conn, agent_id, project_id)?;
+            db::edit_message(conn, message_id, "agent", agent_name, body)?;
+            Ok(json!({ "message_id": message_id, "edited": true }))
+        }
+        "delete_message" => {
+            let message_id = arg_i64(args, "message_id")?;
+            let (channel_id, ..) = db::message_meta(conn, message_id)?
+                .ok_or_else(|| format!("message {message_id} not found"))?;
+            let project_id = db::project_of_channel(conn, channel_id)?
+                .ok_or_else(|| format!("channel {channel_id} not found"))?;
+            require_access(conn, agent_id, project_id)?;
+            db::delete_message(conn, message_id, "agent", agent_name, false)?;
+            Ok(json!({ "message_id": message_id, "deleted": true }))
         }
         "set_typing" => {
             let channel_id = arg_i64(args, "channel_id")?;
@@ -347,7 +392,7 @@ mod tests {
         let request = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let response = handle(&conn, agent_id, &name, &request).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 11);
 
         let request = json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -405,5 +450,43 @@ mod tests {
         call(agent_id, &name, "set_typing", json!({ "channel_id": general_id, "typing": true }));
         call(agent_id, &name, "set_typing", json!({ "channel_id": general_id, "typing": false }));
         assert_eq!(db::list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn edit_delete_own_only_and_reply_mentions() {
+        let (conn, agent_id, name, project_id) = setup();
+        let channels = db::list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+        let human_msg = db::post_message(&conn, general_id, "human", "You", "question").unwrap();
+        let call = |agent_id: i64, agent_name: &str, tool: &str, args: Value| {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            });
+            handle(&conn, agent_id, agent_name, &request).unwrap()
+        };
+        // Reply to human: no auto-mention needed, quote stored.
+        let response = call(agent_id, &name, "post_message",
+            json!({ "channel_id": general_id, "body": "answer", "reply_to_id": human_msg }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
+        let mine = messages.as_array().unwrap().last().unwrap().clone();
+        assert_eq!(mine["reply"]["author_name"], "You");
+        let my_id = mine["id"].as_i64().unwrap();
+
+        // Edit/delete own works; human's message is forbidden.
+        assert_eq!(call(agent_id, &name, "edit_message",
+            json!({ "message_id": my_id, "body": "better answer" }))["result"]["isError"], false);
+        assert_eq!(call(agent_id, &name, "edit_message",
+            json!({ "message_id": human_msg, "body": "rewritten" }))["result"]["isError"], true);
+        assert_eq!(call(agent_id, &name, "delete_message",
+            json!({ "message_id": human_msg }))["result"]["isError"], true);
+        assert_eq!(call(agent_id, &name, "delete_message",
+            json!({ "message_id": my_id }))["result"]["isError"], false);
+        let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
+        let mine = messages.as_array().unwrap().iter().find(|m| m["id"] == my_id).unwrap();
+        assert_eq!(mine["deleted"], true);
+        assert_eq!(mine["body"], "");
     }
 }

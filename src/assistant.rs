@@ -930,4 +930,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+
+    #[test]
+    fn reply_to_api_agent_auto_mentions_and_triggers() {
+        let (base, _rx) = mock_api(
+            200,
+            r#"{"choices":[{"message":{"content":"Reply received!"}}]}"#,
+        );
+        let shared = test_shared_db();
+        let (general_id, nova_msg, final_body) = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "Demo", "").unwrap();
+            let nova = db::create_api_agent(&conn, "Nova", &base, "mock-model", "nvapi-x1234").unwrap();
+            db::add_agent_to_project(&conn, project_id, nova).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            let general_id = channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+            let nova_msg = db::post_message(&conn, general_id, "agent", "Nova", "ready").unwrap();
+            let (_id, final_body) = db::post_message_reply(
+                &conn, general_id, "human", "You", "go ahead", Some(nova_msg)).unwrap();
+            (general_id, nova_msg, final_body)
+        };
+        assert_eq!(final_body, "@Nova go ahead");
+        let _ = nova_msg;
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: final_body,
+        }).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            {
+                let conn = shared.lock().unwrap();
+                let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
+                let list = messages.as_array().unwrap();
+                if list.iter().any(|m| m["body"] == "Reply received!") {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "reply-triggered answer never arrived");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }

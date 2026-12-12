@@ -48,6 +48,10 @@
     <div id="composer-wrap">
       <!-- @mention autocomplete -->
       <div id="mention-dropdown" class="hidden" role="listbox" aria-label="Mention an agent"></div>
+      <div id="reply-bar" class="hidden">
+        <span id="reply-bar-text"></span>
+        <button id="reply-cancel" type="button" title="Cancel reply" aria-label="Cancel reply">✕</button>
+      </div>
       <form id="message-form">
         <textarea id="message-input" rows="1" placeholder="Message…  type @ to mention an agent (Shift+Enter for a new line)"
                autocomplete="off" disabled></textarea>

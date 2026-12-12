@@ -985,3 +985,200 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   scrollbar-color: rgba(255,255,255,0.35) transparent;
 }
 #message-form button[type="submit"] { min-height: 42px; }
+
+/* Message actions (v0.5.4), Muse-chat style: glass icon pill at
+   the message top-right on hover/focus/long-press, compact reply
+   quote inset, composer reply bar, muted edited label. */
+.message { position: relative; }
+.message-actions {
+  position: absolute;
+  top: -14px;
+  right: 10px;
+  z-index: 4;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 99px;
+  background: linear-gradient(160deg, rgba(52,56,104,0.96), rgba(30,33,68,0.95));
+  border: 1px solid rgba(255,255,255,0.30);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 6px 16px rgba(2,6,24,0.45);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.message:hover .message-actions,
+.message:focus-within .message-actions,
+.message.actions-open .message-actions {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+@media (hover: none) {
+  .message-actions { opacity: 0.92; pointer-events: auto; transform: none; }
+}
+.message-actions button {
+  width: 30px; height: 28px;
+  border: none;
+  border-radius: 99px;
+  background: transparent;
+  color: rgba(235,238,255,0.88);
+  font-size: 14px;
+  cursor: pointer;
+}
+.message-actions button:hover { background: rgba(255,255,255,0.18); color: #fff; }
+.message-actions button.danger:hover { background: rgba(244,63,94,0.35); }
+.message.flash .bubble {
+  animation: message-flash 1.2s ease;
+}
+@keyframes message-flash {
+  0%, 40% { border-color: rgba(251,191,36,0.9); box-shadow: 0 0 0 3px rgba(245,158,11,0.35); }
+  100% { }
+}
+.reply-quote {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-bottom: 7px;
+  padding: 6px 10px;
+  border: none;
+  border-left: 3px solid rgba(167,139,250,0.85);
+  border-radius: 10px;
+  background: rgba(10,12,30,0.38);
+  color: rgba(235,238,255,0.85);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.reply-quote:hover { background: rgba(10,12,30,0.55); }
+.reply-quote-author { font-weight: 750; display: block; font-size: 12.5px; }
+.reply-quote-snippet {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+.edited-label { color: rgba(226,232,255,0.45); font-size: 11.5px; }
+.deleted-text { color: rgba(226,232,255,0.5); font-style: italic; }
+.message.deleted .bubble { opacity: 0.75; }
+.edit-box { display: flex; flex-direction: column; gap: 8px; min-width: min(420px, 70vw); }
+.edit-input {
+  width: 100%;
+  background: rgba(10,12,30,0.45);
+  border: 1px solid rgba(196,181,253,0.6);
+  border-radius: 13px;
+  color: #fff;
+  font: inherit;
+  font-size: 15px;
+  padding: 9px 11px;
+  outline: none;
+  resize: vertical;
+}
+.edit-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.edit-actions button {
+  border: 1px solid rgba(255,255,255,0.35);
+  border-radius: 11px;
+  padding: 6px 14px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 650;
+  background: rgba(255,255,255,0.12);
+  color: #fff;
+}
+.edit-actions .edit-save { background: linear-gradient(135deg, #8b5cf6, #2563eb); }
+#reply-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border-radius: 14px;
+  border-left: 3px solid rgba(167,139,250,0.9);
+  background: rgba(30,33,68,0.88);
+  border-top: 1px solid rgba(255,255,255,0.18);
+  border-right: 1px solid rgba(255,255,255,0.18);
+  border-bottom: 1px solid rgba(255,255,255,0.18);
+  font-size: 13.5px;
+  color: rgba(235,238,255,0.92);
+}
+#reply-bar-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#reply-cancel {
+  flex: none;
+  width: 26px; height: 26px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.3);
+  background: rgba(255,255,255,0.10);
+  color: #fff;
+  cursor: pointer;
+}
+#reply-cancel:hover { background: rgba(244,63,94,0.35); }
+@media (prefers-reduced-motion: reduce) {
+  .message-actions { transition: none; transform: none; }
+  .message.flash .bubble { animation: none; }
+}
+
+/* Agent card layout rework (v0.5.4): grid avatar | main, reserved
+   actions row underneath. Hover fades buttons in; the row always
+   occupies its height, so content never shifts or overlaps. */
+.agent {
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
+  column-gap: 11px;
+  row-gap: 4px;
+  align-items: start;
+}
+.agent .avatar-wrap { grid-row: 1 / span 2; }
+.agent-main { min-width: 0; }
+.agent-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.agent-name-row .agent-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-name-row .api-tag { margin-left: 0; flex: none; }
+.agent-actions {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+}
+.agent-actions .member-tag,
+.agent-actions .add-btn { margin-left: auto; }
+.agent .agent-icon-btn {
+  width: 30px; height: 30px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255,255,255,0.22);
+  border-radius: 10px;
+  background: rgba(255,255,255,0.08);
+  font-size: 13px;
+  padding: 0;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.agent:hover .agent-icon-btn,
+.agent:focus-within .agent-icon-btn { opacity: 1; }
+@media (hover: none) {
+  .agent .agent-icon-btn { opacity: 0.92; }
+}
+.agent .agent-icon-btn.wake-btn { opacity: 0; }
+.agent:hover .agent-icon-btn.wake-btn,
+.agent:focus-within .agent-icon-btn.wake-btn { opacity: 1; }
+@media (hover: none) {
+  .agent .agent-icon-btn.wake-btn { opacity: 0.92; }
+}

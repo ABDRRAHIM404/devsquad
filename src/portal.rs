@@ -651,9 +651,11 @@ fn channel_page(
     // Latest 100 messages, oldest first.
     let messages =
         db::list_messages(conn, channel_id, 0, 100).unwrap_or_else(|_| Value::Array(vec![]));
+    let csrf = escape(&form_csrf(session));
     let mut message_html = String::new();
     if let Some(list) = messages.as_array() {
         for message in list {
+            let message_id = message.get("id").and_then(Value::as_i64).unwrap_or(0);
             let author = str_field(message, "author_name");
             let author_type = str_field(message, "author_type");
             let body = str_field(message, "body");
@@ -661,14 +663,75 @@ fn channel_page(
                 .get("created_at")
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            let deleted = message.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+            let edited = message.get("edited_at").and_then(Value::as_i64).is_some();
+            let own = author_type == "agent" && author == session.agent_name;
+            let quote_html = match message.get("reply") {
+                Some(reply) if !reply.is_null() => format!(
+                    "<div class=\"note\">↩ <strong>{}</strong>: {}</div>",
+                    escape(str_field(reply, "author_name")),
+                    escape(str_field(reply, "snippet"))
+                ),
+                _ => String::new(),
+            };
+            let body_html = if deleted {
+                "<em>message deleted</em>".to_string()
+            } else {
+                escape(body)
+            };
+            let edited_html = if edited && !deleted {
+                " <span class=\"meta\">(edited)</span>"
+            } else {
+                ""
+            };
+            // Reply works like tagging: posting a reply auto-mentions
+            // the parent author if they are an agent.
+            let reply_form = if deleted {
+                String::new()
+            } else {
+                format!(
+                    "<details><summary>Reply</summary>\
+                     <form method=\"post\" action=\"/channels/{channel_id}/messages\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"reply_to_id\" value=\"{message_id}\">\
+                     <p><label>Reply to {}<br>\
+                     <textarea name=\"body\" rows=\"3\" maxlength=\"{MAX_FIELD_LEN}\" required></textarea></label></p>\
+                     <p><button type=\"submit\">Post reply</button></p></form></details>",
+                    escape(author)
+                )
+            };
+            let edit_form = if own && !deleted {
+                format!(
+                    "<details><summary>Edit</summary>\
+                     <form method=\"post\" action=\"/messages/{message_id}/edit\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <p><label>New text<br>\
+                     <textarea name=\"body\" rows=\"3\" maxlength=\"{MAX_FIELD_LEN}\" required>{}</textarea></label></p>\
+                     <p><button type=\"submit\">Save edit</button></p></form></details>",
+                    escape(body)
+                )
+            } else {
+                String::new()
+            };
+            let delete_form = if own && !deleted {
+                format!(
+                    "<details><summary>Delete</summary>\
+                     <form method=\"post\" action=\"/messages/{message_id}/delete\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <p>Delete this message? A \"message deleted\" tombstone stays.</p>\
+                     <p><button type=\"submit\">Delete message</button></p></form></details>"
+                )
+            } else {
+                String::new()
+            };
             message_html.push_str(&format!(
-                "<div class=\"msg\"><div class=\"meta\">{}<strong>{}</strong> ({}) — {}</div>\
-                 <div class=\"body\">{}</div></div>",
+                "<div class=\"msg\" id=\"message-{message_id}\"><div class=\"meta\">{}<strong>{}</strong> ({}) — {}{}</div>\
+                 {quote_html}<div class=\"body\">{body_html}</div>{reply_form}{edit_form}{delete_form}</div>",
                 avatar_img(author, 28),
                 escape(author),
                 escape(author_type),
                 escape(&format_ts(created)),
-                escape(body)
+                edited_html,
             ));
         }
     }
@@ -1015,9 +1078,19 @@ pub fn route(
             if body.len() > MAX_FIELD_LEN {
                 return error_page(400, "Message too long", "Keep messages under 10000 characters.");
             }
-            match db::post_message(&conn, channel_id, "agent", &session.agent_name, body) {
-                Ok(_) => {
-                    assistant::on_message(channel_id, "agent", &session.agent_name, body);
+            let reply_to_id = form
+                .get("reply_to_id")
+                .and_then(|value| value.parse::<i64>().ok());
+            match db::post_message_reply(
+                &conn,
+                channel_id,
+                "agent",
+                &session.agent_name,
+                body,
+                reply_to_id,
+            ) {
+                Ok((_id, final_body)) => {
+                    assistant::on_message(channel_id, "agent", &session.agent_name, &final_body);
                     redirect(&format!("/channels/{channel_id}"))
                 }
                 Err(e) => error_page(400, "Could not post", &e),
@@ -1055,6 +1128,46 @@ pub fn route(
                 _ => return error_page(400, "Bad typing value", "typing must be 1 or 0."),
             }
             redirect(&format!("/channels/{channel_id}"))
+        }
+
+        ("POST", ["messages", message_id, action])
+            if matches!(*action, "edit" | "delete") =>
+        {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            if !csrf_valid(session, form) {
+                return error_page(403, "Forbidden", "Invalid or missing CSRF token.");
+            }
+            let Some(message_id) = parse_id(message_id) else {
+                return not_found_page();
+            };
+            let Ok(Some((channel_id, _type, _author, _deleted))) =
+                db::message_meta(&conn, message_id)
+            else {
+                return not_found_page();
+            };
+            let Ok(Some(project_id)) = db::project_of_channel(&conn, channel_id) else {
+                return not_found_page();
+            };
+            match db::agent_can_access_project(&conn, session.agent_id, project_id) {
+                Ok(true) => {}
+                _ => return not_found_page(),
+            }
+            // Own messages only — db enforces author match.
+            let result = if *action == "edit" {
+                let body = form.get("body").map(|s| s.as_str()).unwrap_or("");
+                if body.len() > MAX_FIELD_LEN {
+                    return error_page(400, "Message too long", "Keep messages under 10000 characters.");
+                }
+                db::edit_message(&conn, message_id, "agent", &session.agent_name, body)
+            } else {
+                db::delete_message(&conn, message_id, "agent", &session.agent_name, false)
+            };
+            match result {
+                Ok(()) => redirect(&format!("/channels/{channel_id}")),
+                Err(e) => error_page(403, "Not allowed", &e),
+            }
         }
 
         // ----------------------------------------------------------- task
@@ -1604,5 +1717,47 @@ mod tests {
         // Unknown avatar and logged-out access are 404.
         assert_eq!(call(&f, "GET", "/avatars/echo.webp", &[], Some(&cookie)).status, 404);
         assert_eq!(call(&f, "GET", "/avatars/nova.webp", &[], None).status, 404);
+    }
+
+    #[test]
+    fn reply_edit_delete_own_only() {
+        let f = fixture();
+        let cookie = login_cookie(&f);
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        assert!(channel.body.contains("Reply"), "{}", channel.body);
+        let csrf = csrf_from(&channel.body);
+        let human_msg = {
+            let conn = f.db.lock().unwrap();
+            db::list_messages(&conn, f.general_id, 0, 50).unwrap()[0]["id"].as_i64().unwrap()
+        };
+        // Reply via portal form.
+        let reply = call(&f, "POST", &format!("/channels/{}/messages", f.general_id),
+            &[("csrf", csrf.as_str()), ("body", "portal reply"),
+              ("reply_to_id", &human_msg.to_string())], Some(&cookie));
+        assert_eq!(reply.status, 303);
+        let my_id = {
+            let conn = f.db.lock().unwrap();
+            let messages = db::list_messages(&conn, f.general_id, 0, 50).unwrap();
+            let mine = messages.as_array().unwrap().last().unwrap().clone();
+            assert_eq!(mine["reply"]["author_name"], "You");
+            mine["id"].as_i64().unwrap()
+        };
+        // Edit own ok, human's forbidden; delete own ok.
+        let edit = call(&f, "POST", &format!("/messages/{my_id}/edit"),
+            &[("csrf", csrf.as_str()), ("body", "edited reply")], Some(&cookie));
+        assert_eq!(edit.status, 303);
+        let forbidden = call(&f, "POST", &format!("/messages/{human_msg}/edit"),
+            &[("csrf", csrf.as_str()), ("body", "rewritten")], Some(&cookie));
+        assert_eq!(forbidden.status, 403);
+        let forbidden = call(&f, "POST", &format!("/messages/{human_msg}/delete"),
+            &[("csrf", csrf.as_str())], Some(&cookie));
+        assert_eq!(forbidden.status, 403);
+        let delete = call(&f, "POST", &format!("/messages/{my_id}/delete"),
+            &[("csrf", csrf.as_str())], Some(&cookie));
+        assert_eq!(delete.status, 303);
+        let conn = f.db.lock().unwrap();
+        let messages = db::list_messages(&conn, f.general_id, 0, 50).unwrap();
+        let mine = messages.as_array().unwrap().iter().find(|m| m["id"] == my_id).unwrap();
+        assert_eq!(mine["deleted"], true);
     }
 }

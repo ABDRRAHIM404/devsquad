@@ -157,6 +157,14 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     ] {
         ensure_column(conn, "agents", column, definition)?;
     }
+    // Migration (v0.5.4): message replies, edits, soft deletes.
+    for (column, definition) in [
+        ("reply_to_id", "INTEGER"),
+        ("edited_at", "INTEGER"),
+        ("deleted_at", "INTEGER"),
+    ] {
+        ensure_column(conn, "messages", column, definition)?;
+    }
     // A crash/restart must not leave stale presence behind.
     let _ = conn.execute("UPDATE agents SET api_status = '' WHERE api_status != ''", []);
     let _ = conn.execute("DELETE FROM agent_presence", []);
@@ -688,21 +696,133 @@ pub fn post_message(
     author_name: &str,
     body: &str,
 ) -> DbResult<i64> {
-    let body = body.trim();
+    Ok(post_message_reply(conn, channel_id, author_type, author_name, body, None)?.0)
+}
+
+/// Post a message, optionally as a reply. Replying to an agent
+/// auto-prepends `@Agent` (unless already mentioned or replying to
+/// yourself), so a reply works like tagging: replying to Nova
+/// triggers her, replying to Astro/Instinct mentions them.
+/// Returns (message_id, final_body) — callers pass final_body to
+/// the assistant trigger so the auto-mention is seen.
+pub fn post_message_reply(
+    conn: &Connection,
+    channel_id: i64,
+    author_type: &str,
+    author_name: &str,
+    body: &str,
+    reply_to_id: Option<i64>,
+) -> DbResult<(i64, String)> {
+    let mut body = body.trim().to_string();
     if body.is_empty() {
         return Err("message is empty".into());
     }
+    if let Some(parent_id) = reply_to_id {
+        let parent: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT channel_id, author_type, author_name FROM messages WHERE id = ?1",
+                params![parent_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(err)?;
+        let Some((parent_channel, parent_type, parent_name)) = parent else {
+            return Err(format!("reply target message {parent_id} not found"));
+        };
+        if parent_channel != channel_id {
+            return Err("reply target is in a different channel".into());
+        }
+        if parent_type == "agent"
+            && parent_name != author_name
+            && !body.contains(&format!("@{parent_name}"))
+        {
+            body = format!("@{parent_name} {body}");
+        }
+    }
     conn.execute(
-        "INSERT INTO messages (channel_id, author_type, author_name, body, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![channel_id, author_type, author_name, body, now()],
+        "INSERT INTO messages (channel_id, author_type, author_name, body, created_at, reply_to_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![channel_id, author_type, author_name, body, now(), reply_to_id],
     )
     .map_err(err)?;
     let message_id = conn.last_insert_rowid();
     if author_type == "agent" {
         clear_presence_by_name(conn, channel_id, author_name);
     }
-    Ok(message_id)
+    Ok((message_id, body))
+}
+
+/// One message's ownership/location metadata, for edit/delete checks.
+pub fn message_meta(
+    conn: &Connection,
+    message_id: i64,
+) -> DbResult<Option<(i64, String, String, bool)>> {
+    conn.query_row(
+        "SELECT channel_id, author_type, author_name, deleted_at IS NOT NULL
+         FROM messages WHERE id = ?1",
+        params![message_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, i64>(3)? != 0)),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Edit your own message. Nobody edits anyone else's words — not
+/// even the human admin. Deleted messages cannot be edited.
+pub fn edit_message(
+    conn: &Connection,
+    message_id: i64,
+    author_type: &str,
+    author_name: &str,
+    new_body: &str,
+) -> DbResult<()> {
+    let new_body = new_body.trim();
+    if new_body.is_empty() {
+        return Err("message is empty".into());
+    }
+    let Some((_channel, msg_type, msg_author, deleted)) = message_meta(conn, message_id)? else {
+        return Err(format!("message {message_id} not found"));
+    };
+    if deleted {
+        return Err("cannot edit a deleted message".into());
+    }
+    if msg_type != author_type || msg_author != author_name {
+        return Err("you can only edit your own messages".into());
+    }
+    conn.execute(
+        "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
+        params![new_body, now(), message_id],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// Soft-delete a message: the row stays as a tombstone so reply
+/// quotes keep their place ("message deleted"). Agents delete only
+/// their own; the human admin (`allow_any`) may delete any message
+/// in their own workspace.
+pub fn delete_message(
+    conn: &Connection,
+    message_id: i64,
+    author_type: &str,
+    author_name: &str,
+    allow_any: bool,
+) -> DbResult<()> {
+    let Some((_channel, msg_type, msg_author, deleted)) = message_meta(conn, message_id)? else {
+        return Err(format!("message {message_id} not found"));
+    };
+    if deleted {
+        return Err("message is already deleted".into());
+    }
+    if !allow_any && (msg_type != author_type || msg_author != author_name) {
+        return Err("you can only delete your own messages".into());
+    }
+    conn.execute(
+        "UPDATE messages SET deleted_at = ?1 WHERE id = ?2",
+        params![now(), message_id],
+    )
+    .map_err(err)?;
+    Ok(())
 }
 
 pub fn list_messages(
@@ -714,21 +834,50 @@ pub fn list_messages(
     let limit = limit.clamp(1, 500);
     let mut stmt = conn
         .prepare(
-            "SELECT id, channel_id, author_type, author_name, body, created_at
-             FROM messages
-             WHERE channel_id = ?1 AND id > ?2
-             ORDER BY id DESC LIMIT ?3",
+            "SELECT m.id, m.channel_id, m.author_type, m.author_name, m.body,
+                    m.created_at, m.reply_to_id, m.edited_at, m.deleted_at,
+                    p.author_name, p.author_type, p.body, p.deleted_at
+             FROM messages m
+             LEFT JOIN messages p ON p.id = m.reply_to_id
+             WHERE m.channel_id = ?1 AND m.id > ?2
+             ORDER BY m.id DESC LIMIT ?3",
         )
         .map_err(err)?;
     let rows = stmt
         .query_map(params![channel_id, after_id, limit], |row| {
+            let deleted = row.get::<_, Option<i64>>(8)?.is_some();
+            let reply_to_id = row.get::<_, Option<i64>>(6)?;
+            let reply = match reply_to_id {
+                Some(parent_id) => {
+                    let parent_deleted = row.get::<_, Option<i64>>(12)?.is_some();
+                    let parent_body = row.get::<_, Option<String>>(11)?.unwrap_or_default();
+                    let snippet: String = if parent_deleted {
+                        "message deleted".to_string()
+                    } else {
+                        parent_body.chars().take(160).collect()
+                    };
+                    json!({
+                        "id": parent_id,
+                        "author_name": row.get::<_, Option<String>>(9)?,
+                        "author_type": row.get::<_, Option<String>>(10)?,
+                        "snippet": snippet,
+                        "deleted": parent_deleted,
+                    })
+                }
+                None => Value::Null,
+            };
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "channel_id": row.get::<_, i64>(1)?,
                 "author_type": row.get::<_, String>(2)?,
                 "author_name": row.get::<_, String>(3)?,
-                "body": row.get::<_, String>(4)?,
+                // Deleted content is never sent back out.
+                "body": if deleted { String::new() } else { row.get::<_, String>(4)? },
                 "created_at": row.get::<_, i64>(5)?,
+                "reply_to_id": reply_to_id,
+                "reply": reply,
+                "edited_at": row.get::<_, Option<i64>>(7)?,
+                "deleted": deleted,
             }))
         })
         .map_err(err)?;
@@ -739,7 +888,6 @@ pub fn list_messages(
     out.reverse(); // oldest first, like a chat
     Ok(Value::Array(out))
 }
-
 
 // --------------------------------------------------------------- presence
 
@@ -2164,5 +2312,53 @@ mod tests {
             params![now() - 1, nova_id],
         ).unwrap();
         assert_eq!(list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reply_quote_mention_edit_delete_tombstone() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+        let ideas_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "ideas").unwrap()["id"].as_i64().unwrap();
+
+        let nova_msg = post_message(&conn, general_id, "agent", "Nova", "I can help").unwrap();
+        // Reply auto-mentions the agent author (tagging behaviour).
+        let (reply_id, final_body) = post_message_reply(
+            &conn, general_id, "human", "You", "yes please", Some(nova_msg)).unwrap();
+        assert_eq!(final_body, "@Nova yes please");
+        let messages = list_messages(&conn, general_id, 0, 50).unwrap();
+        let reply = messages.as_array().unwrap().iter().find(|m| m["id"] == reply_id).unwrap();
+        assert_eq!(reply["reply"]["author_name"], "Nova");
+        assert_eq!(reply["reply"]["snippet"], "I can help");
+        assert_eq!(reply["deleted"], false);
+
+        // Reply target must be in the same channel.
+        assert!(post_message_reply(&conn, ideas_id, "human", "You", "x", Some(nova_msg)).is_err());
+        assert!(post_message_reply(&conn, general_id, "human", "You", "x", Some(99999)).is_err());
+
+        // Edit: own only, edited_at set; others forbidden even for human.
+        edit_message(&conn, reply_id, "human", "You", "@Nova yes please, now").unwrap();
+        assert!(edit_message(&conn, nova_msg, "human", "You", "rewritten").is_err());
+        assert!(edit_message(&conn, reply_id, "agent", "Nova", "rewritten").is_err());
+        let messages = list_messages(&conn, general_id, 0, 50).unwrap();
+        let reply = messages.as_array().unwrap().iter().find(|m| m["id"] == reply_id).unwrap();
+        assert!(reply["edited_at"].as_i64().is_some());
+
+        // Delete: agent own only; human admin any. Tombstone hides
+        // body and the reply quote shows "message deleted".
+        assert!(delete_message(&conn, nova_msg, "agent", "Astro", false).is_err());
+        delete_message(&conn, nova_msg, "human", "You", true).unwrap();
+        let messages = list_messages(&conn, general_id, 0, 50).unwrap();
+        let parent = messages.as_array().unwrap().iter().find(|m| m["id"] == nova_msg).unwrap();
+        assert_eq!(parent["deleted"], true);
+        assert_eq!(parent["body"], "");
+        let reply = messages.as_array().unwrap().iter().find(|m| m["id"] == reply_id).unwrap();
+        assert_eq!(reply["reply"]["deleted"], true);
+        assert_eq!(reply["reply"]["snippet"], "message deleted");
+        assert!(edit_message(&conn, nova_msg, "agent", "Nova", "back").is_err());
+        assert!(delete_message(&conn, nova_msg, "human", "You", true).is_err());
     }
 }

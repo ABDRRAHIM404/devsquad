@@ -746,11 +746,35 @@ fn route(
                 return json_err(400, "bad channel id");
             };
             let text = body.get("body").and_then(Value::as_str).unwrap_or("");
-            match db::post_message(&conn, channel_id, "human", "You", text) {
-                Ok(id) => {
-                    assistant::on_message(channel_id, "human", "You", text);
+            let reply_to_id = body.get("reply_to_id").and_then(Value::as_i64);
+            match db::post_message_reply(&conn, channel_id, "human", "You", text, reply_to_id) {
+                Ok((id, final_body)) => {
+                    assistant::on_message(channel_id, "human", "You", &final_body);
                     json_ok(json!({ "id": id }))
                 }
+                Err(e) => json_err(400, &e),
+            }
+        }
+
+        // Edit own human message; delete any message (human admin
+        // is boss of the workspace, but never edits others' words).
+        (Method::Patch, ["api", "messages", message_id])
+        | (Method::Put, ["api", "messages", message_id]) => {
+            let Some(message_id) = parse_id(message_id) else {
+                return json_err(400, "bad message id");
+            };
+            let text = body.get("body").and_then(Value::as_str).unwrap_or("");
+            match db::edit_message(&conn, message_id, "human", "You", text) {
+                Ok(()) => json_ok(json!({ "ok": true })),
+                Err(e) => json_err(400, &e),
+            }
+        }
+        (Method::Delete, ["api", "messages", message_id]) => {
+            let Some(message_id) = parse_id(message_id) else {
+                return json_err(400, "bad message id");
+            };
+            match db::delete_message(&conn, message_id, "human", "You", true) {
+                Ok(()) => json_ok(json!({ "ok": true })),
                 Err(e) => json_err(400, &e),
             }
         }
