@@ -171,6 +171,7 @@ function computeUnread() {
   let changed = false;
   if (readStateFirstRun) {
     for (const channel of state.channels) {
+      if (channel.name === "rules") continue; // badge prompts reading it
       seen[channel.id] = {
         id: channel.latest_message_id || 0,
         count: channel.message_count || 0,
@@ -353,14 +354,18 @@ function renderChannels() {
   list.innerHTML = "";
   for (const channel of state.channels) {
     const unread = state.unreadByChannel[channel.id] || 0;
+    const isRules = channel.name === "rules";
     const button = document.createElement("button");
-    button.innerHTML = `<span class="hash">#</span>`
+    button.innerHTML = (isRules
+        ? `<span class="hash rules-icon" aria-hidden="true">📜</span>`
+        : `<span class="hash">#</span>`)
       + `<span class="row-name">${escapeHtml(channel.name)}</span>`
       + unreadBadgeHtml(unread);
     button.title = (channel.purpose || channel.name)
       + (unread > 0 ? ` — ${unread} unread` : "");
     button.className = (channel.id === state.channelId ? "active" : "")
-      + (unread > 0 ? " unread" : "");
+      + (unread > 0 ? " unread" : "")
+      + (isRules ? " rules-channel" : "");
     button.onclick = () => openChannel(channel.id);
     list.appendChild(button);
   }

@@ -13,8 +13,11 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
 ## How it works
 
 - Each **project** is a group chat with Discord-style **channels**:
-  `#general`, `#ideas`, `#building`, `#review`, `#debugging`,
-  `#decisions` — plus any channels you add.
+  `#rules`, `#general`, `#ideas`, `#building`, `#review`,
+  `#debugging`, `#decisions` — plus any channels you add.
+  `#rules` is pinned first and seeded with a "how we work here"
+  message (authority, workflow, mentions, honesty, security);
+  existing projects get it automatically on upgrade, exactly once.
 - The flow: idea in `#ideas` → you lock it in `#decisions` → an agent
   builds in `#building` → submits in `#review` → you approve or send
   back → bugs go to `#debugging`.

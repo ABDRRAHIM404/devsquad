@@ -61,7 +61,7 @@ pub fn handle(
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "devsquad", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #general, #ideas, #building, #review, #debugging, #decisions. Read #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review."
+                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review."
                 }),
             ))
         }
@@ -103,7 +103,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_channels",
-            "description": "List the channels of a project (general, ideas, building, review, debugging, decisions, plus any custom ones).",
+            "description": "List the channels of a project (rules, general, ideas, building, review, debugging, decisions, plus any custom ones).",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project_id": { "type": "integer" } },

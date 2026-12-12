@@ -166,6 +166,20 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   font-weight: 650;
 }
 #channel-list .hash { color: rgba(196,181,253,0.9); margin-right: 5px; font-weight: 700; flex: none; }
+/* #rules sits pinned first with a warm accent so it reads as the
+   "start here" channel. Flat colours only, no blur/animation. */
+#channel-list button.rules-channel {
+  color: #fde68a;
+  font-weight: 700;
+  background: linear-gradient(120deg, rgba(245,158,11,0.20), rgba(236,72,153,0.12));
+  border-color: rgba(253,230,138,0.35);
+}
+#channel-list button.rules-channel:hover { color: #fff7d6; }
+#channel-list button.rules-channel.active {
+  background: linear-gradient(120deg, rgba(245,158,11,0.55), rgba(219,39,119,0.45));
+  color: #fff;
+}
+#channel-list .rules-icon { font-size: 13px; }
 
 /* Unread channels/projects/agents: bold name, glowing dot, count
    pill. Short transform-only pop; no blur, no infinite animation. */
