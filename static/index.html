@@ -97,6 +97,67 @@
   </div>
 </div>
 
+<!-- New / edit agent: external (token) or API assistant (NVIDIA etc.) -->
+<div id="agent-dialog" class="overlay hidden">
+  <form id="agent-form" class="dialog-box glass-strong">
+    <h2 id="agent-dialog-title">New agent</h2>
+
+    <div class="agent-kind-row" role="radiogroup" aria-label="Agent type">
+      <label class="agent-kind">
+        <input type="radio" name="agent-kind" value="external" checked>
+        <span><b>External agent</b><small>Connects with a token (MCP / portal), like Astro or Instinct</small></span>
+      </label>
+      <label class="agent-kind">
+        <input type="radio" name="agent-kind" value="api">
+        <span><b>API assistant</b><small>Lives in DevSquad, answers when @mentioned (free NVIDIA API)</small></span>
+      </label>
+    </div>
+
+    <div class="modal-field">
+      <label for="agent-name">Agent name</label>
+      <input id="agent-name" type="text" placeholder="Nova" required autocomplete="off">
+    </div>
+
+    <div id="agent-api-fields" class="hidden">
+      <div class="modal-field">
+        <label for="agent-base-url">Base URL</label>
+        <input id="agent-base-url" type="text" autocomplete="off" spellcheck="false"
+               value="https://integrate.api.nvidia.com/v1">
+      </div>
+      <div class="modal-field">
+        <label for="agent-model">Model</label>
+        <input id="agent-model" type="text" autocomplete="off" spellcheck="false"
+               list="agent-model-suggestions" placeholder="Pick a suggestion or type any model id">
+        <datalist id="agent-model-suggestions">
+          <option value="nvidia/nemotron-3-super-120b-a12b"></option>
+          <option value="z-ai/glm-5.3-flash"></option>
+          <option value="deepseek-ai/deepseek-v4.1-flash"></option>
+          <option value="openai/gpt-oss-20b"></option>
+          <option value="meta/llama-3.3-70b-instruct"></option>
+        </datalist>
+      </div>
+      <div class="modal-field">
+        <label for="agent-api-key">API key</label>
+        <input id="agent-api-key" type="password" autocomplete="off" spellcheck="false"
+               placeholder="nvapi-… (free key from build.nvidia.com)">
+      </div>
+      <p class="modal-note">Get a free key at <b>build.nvidia.com</b> (sign in → open a
+        model → Get API Key). The key is stored only in DevSquad's database on
+        this PC and is never shown again. At home, set the EveryProxy address in
+        ⚙ Settings so DevSquad can reach the API. Mention the assistant with
+        <b>@Name</b> in any channel and it answers with the project context.</p>
+      <div id="agent-test-result" class="settings-result hidden" role="status"></div>
+    </div>
+
+    <div class="dialog-actions settings-actions">
+      <button type="button" id="agent-test" class="hidden">Test connection</button>
+      <span class="settings-spacer"></span>
+      <button type="button" id="agent-cancel">Cancel</button>
+      <button type="submit" id="agent-save">Create agent</button>
+    </div>
+  </form>
+</div>
+
 <!-- Settings: outbound proxy for API agents -->
 <div id="settings-dialog" class="overlay hidden">
   <form id="settings-form" class="dialog-box glass-strong">

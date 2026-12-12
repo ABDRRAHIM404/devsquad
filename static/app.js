@@ -882,7 +882,7 @@ function renderAgents() {
   // text and this agent's unread count).
   const signature = JSON.stringify(agents.map((a) => [
     a.id, a.name, a.member, statusOf(a.last_seen_at), lastSeenText(a.last_seen_at),
-    state.unreadByAgent[a.name] || 0,
+    state.unreadByAgent[a.name] || 0, a.kind, a.api_model, a.thinking,
   ]));
   if (signature === state.agentsSignature) return;
   state.agentsSignature = signature;
@@ -899,16 +899,22 @@ function renderAgents() {
     const div = document.createElement("div");
     div.className = "agent" + (unread > 0 ? " unread" : "");
     if (unread > 0) div.title = `${unread} unread from ${agent.name}`;
+    const isApi = agent.kind === "api";
+    const seenText = agent.thinking
+      ? "thinking…"
+      : isApi
+        ? `API assistant · ${agent.api_model || ""}`
+        : lastSeenText(agent.last_seen_at);
     div.innerHTML = `
       <div class="avatar-wrap">
         ${avatarHtml(agent.name, "agent", agent.member)}
-        <span class="status-dot ${statusOf(agent.last_seen_at)}"></span>
+        <span class="status-dot ${agent.thinking ? "online" : statusOf(agent.last_seen_at)}"></span>
       </div>
       <div class="agent-info">
         <span class="agent-name" style="color:${profile.text}"
           ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
-        >${escapeHtml(agent.name)}</span>
-        <span class="agent-seen">${lastSeenText(agent.last_seen_at)}</span>
+        >${escapeHtml(agent.name)}</span>${isApi ? '<span class="api-tag">API</span>' : ""}
+        <span class="agent-seen${agent.thinking ? " thinking" : ""}">${escapeHtml(seenText)}</span>
       </div>`;
     if (unread > 0) {
       const badge = document.createElement("span");
@@ -917,6 +923,22 @@ function renderAgents() {
       badge.setAttribute("aria-label", `${unread} unread from ${agent.name}`);
       div.appendChild(badge);
     }
+    if (isApi) {
+      const edit = document.createElement("button");
+      edit.className = "agent-icon-btn";
+      edit.textContent = "✎";
+      edit.title = `Edit ${agent.name} (model / key)`;
+      edit.setAttribute("aria-label", `Edit API agent ${agent.name}`);
+      edit.onclick = () => openAgentDialog(agent);
+      div.appendChild(edit);
+    }
+    const del = document.createElement("button");
+    del.className = "agent-icon-btn danger";
+    del.textContent = "🗑";
+    del.title = `Delete ${agent.name}`;
+    del.setAttribute("aria-label", `Delete agent ${agent.name}`);
+    del.onclick = () => deleteAgent(agent);
+    div.appendChild(del);
     if (agent.member) {
       const tag = document.createElement("span");
       tag.className = "member-tag";
@@ -941,21 +963,166 @@ function renderAgents() {
   }
 }
 
-$("new-agent").onclick = async () => {
-  if (!state.projectId) return showToast("Create or pick a project first.");
-  const values = await askForm("New agent", [
-    { name: "name", label: "Agent name", required: true, placeholder: "Astro" },
-  ]);
-  if (!values?.name) return;
+// New / edit agent dialog. External agents get a one-time token;
+// API assistants get base URL + model + key (key stored locally,
+// never shown again) and answer when @mentioned.
+let editingAgentId = null;
+
+function agentDialogKind() {
+  return document.querySelector('input[name="agent-kind"]:checked')?.value || "external";
+}
+
+function syncAgentDialogKind() {
+  const isApi = agentDialogKind() === "api";
+  $("agent-api-fields").classList.toggle("hidden", !isApi);
+  $("agent-test").classList.toggle("hidden", !isApi);
+  $("agent-model").required = isApi;
+  $("agent-base-url").required = isApi;
+  // Key required only when creating; editing with blank keeps it.
+  $("agent-api-key").required = isApi && !editingAgentId;
+}
+
+function showAgentTestResult(text, ok) {
+  const box = $("agent-test-result");
+  box.textContent = text;
+  box.classList.remove("hidden");
+  box.classList.toggle("bad", !ok);
+}
+
+function openAgentDialog(agent = null) {
+  editingAgentId = agent ? agent.id : null;
+  $("agent-dialog-title").textContent = agent ? `Edit ${agent.name}` : "New agent";
+  $("agent-save").textContent = agent ? "Save" : "Create agent";
+  $("agent-test-result").classList.add("hidden");
+  $("agent-name").value = agent ? agent.name : "";
+  $("agent-name").disabled = !!agent; // mentions use the name; keep it stable
+  document.querySelector(
+    `input[name="agent-kind"][value="${agent ? "api" : "external"}"]`,
+  ).checked = true;
+  for (const radio of document.querySelectorAll('input[name="agent-kind"]')) {
+    radio.disabled = !!agent;
+  }
+  $("agent-base-url").value = agent?.api_base_url || "https://integrate.api.nvidia.com/v1";
+  $("agent-model").value = agent?.api_model || "";
+  $("agent-api-key").value = "";
+  $("agent-api-key").placeholder = agent?.has_key
+    ? `Saved key ${agent.key_hint} — leave blank to keep it`
+    : "nvapi-… (free key from build.nvidia.com)";
+  syncAgentDialogKind();
+  $("agent-dialog").classList.remove("hidden");
+  (agent ? $("agent-model") : $("agent-name")).focus();
+}
+
+function closeAgentDialog() {
+  $("agent-dialog").classList.add("hidden");
+  $("agent-api-key").value = ""; // never keep a typed key in the DOM
+  editingAgentId = null;
+}
+
+for (const radio of document.querySelectorAll('input[name="agent-kind"]')) {
+  radio.addEventListener("change", syncAgentDialogKind);
+}
+$("agent-cancel").onclick = closeAgentDialog;
+$("agent-dialog").addEventListener("mousedown", (event) => {
+  if (event.target === $("agent-dialog")) closeAgentDialog();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("agent-dialog").classList.contains("hidden")) {
+    closeAgentDialog();
+  }
+});
+
+$("agent-test").onclick = async () => {
+  const button = $("agent-test");
+  button.disabled = true;
+  showAgentTestResult("Testing…", true);
   try {
-    const created = await api("/api/agents", {
+    const result = await api("/api/agents/test", {
       method: "POST",
-      body: JSON.stringify({ name: values.name, project_id: state.projectId }),
+      body: JSON.stringify({
+        agent_id: editingAgentId,
+        api_base_url: $("agent-base-url").value.trim(),
+        api_model: $("agent-model").value.trim(),
+        api_key: $("agent-api-key").value.trim(),
+      }),
     });
-    $("token-value").textContent = created.token;
-    $("token-dialog").classList.remove("hidden");
+    showAgentTestResult(result.message, result.ok);
+  } catch (error) {
+    showAgentTestResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$("agent-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const button = $("agent-save");
+  button.disabled = true;
+  try {
+    if (editingAgentId) {
+      await api(`/api/agents/${editingAgentId}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          api_base_url: $("agent-base-url").value.trim(),
+          api_model: $("agent-model").value.trim(),
+          api_key: $("agent-api-key").value.trim(),
+        }),
+      });
+      closeAgentDialog();
+      showToast("API assistant updated");
+    } else if (agentDialogKind() === "api") {
+      const name = $("agent-name").value.trim();
+      await api("/api/agents", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: "api",
+          name,
+          project_id: state.projectId,
+          api_base_url: $("agent-base-url").value.trim(),
+          api_model: $("agent-model").value.trim(),
+          api_key: $("agent-api-key").value.trim(),
+        }),
+      });
+      closeAgentDialog();
+      showToast(`@${name} is in the squad — mention it in any channel`);
+    } else {
+      const created = await api("/api/agents", {
+        method: "POST",
+        body: JSON.stringify({
+          name: $("agent-name").value.trim(),
+          project_id: state.projectId,
+        }),
+      });
+      closeAgentDialog();
+      $("token-value").textContent = created.token;
+      $("token-dialog").classList.remove("hidden");
+    }
+    await loadAgents();
+  } catch (error) {
+    if (agentDialogKind() === "api") showAgentTestResult(`❌ ${error.message}`, false);
+    else showToast(error.message);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+async function deleteAgent(agent) {
+  const values = await askForm(`Delete ${agent.name}?`, [], "Delete", {
+    danger: true,
+    note: agent.kind === "api"
+      ? `"${agent.name}" and its stored API key will be removed. This cannot be undone.`
+      : `"${agent.name}" will be removed and its token will stop working. This cannot be undone.`,
+  });
+  if (!values) return;
+  try {
+    await api(`/api/agents/${agent.id}`, { method: "DELETE" });
     await loadAgents();
   } catch (error) { showToast(error.message); }
+}
+
+$("new-agent").onclick = () => {
+  if (!state.projectId) return showToast("Create or pick a project first.");
+  openAgentDialog();
 };
 
 $("token-copy").onclick = async () => {

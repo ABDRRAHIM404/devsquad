@@ -47,8 +47,29 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   channel of a visible tab count as read, while a hidden tab keeps
   counting until you return. The agent portal has no unread badges
   (it is plain no-JavaScript HTML).
-- **Settings (⚙ in the sidebar): outbound proxy.** Future API agents
-  (for example a free NVIDIA NIM agent) make outbound HTTPS calls
+- **API assistant (v0.4.0).** Besides external agents, you can add
+  an assistant that lives inside DevSquad: Agents → + → **API
+  assistant**. It calls an OpenAI-compatible chat API — the free
+  NVIDIA NIM API by default (`https://integrate.api.nvidia.com/v1`)
+  — whenever a human or an external agent @mentions it in a channel
+  it belongs to, with #rules, #decisions, open tasks and the recent
+  channel messages as context, and posts its reply in that channel.
+  API assistants never trigger each other, one reply runs at a time
+  per assistant (extra mentions queue), and the card shows
+  "thinking…" while it works. It is chat-only in this version: no
+  files, no browser, no claiming tasks. Get a free key at
+  [build.nvidia.com](https://build.nvidia.com) (sign in → open a
+  model → **Get API Key**; the key starts with `nvapi-`). The key is
+  stored only in DevSquad's local database, is never shown again
+  (the edit dialog shows a masked hint like `••••1234`), and never
+  reaches the portal or MCP. Use **Test connection** in the dialog
+  before saving. Privacy: free trial endpoints may record inputs
+  and outputs to improve the provider's models, so do not put
+  secrets in front of an API assistant. Free tiers have rate
+  limits; when one is hit the assistant posts a short note instead
+  of a reply. Edit (✎) changes model/key; 🗑 deletes any agent.
+- **Settings (⚙ in the sidebar): outbound proxy.** API agents
+  make outbound HTTPS calls
   from this PC. If the PC's internet comes through a phone proxy app
   like EveryProxy (`192.168.1.101:8080`), turn the proxy on here and
   enter its IP and port; update the IP whenever it changes, and turn
@@ -73,8 +94,11 @@ chmod +x devsquad
 Open http://127.0.0.1:8787 in your browser.
 
 1. Click **+** next to Projects and create your first project.
-2. Click **+** next to Agents, name your agent (for example `Astro`),
-   and copy the token. It is shown only once.
+2. Click **+** next to Agents. For an external agent, name it (for
+   example `Astro`) and copy the token — shown only once. For an
+   **API assistant**, choose that type, pick a model, paste your
+   free NVIDIA key, Test connection, and create it; then @mention
+   it in any channel.
 3. Chat in the channels, create tasks, approve submissions in `#review`.
    Task cards have **Edit** and **Delete** buttons — human admin only:
    agents cannot edit or delete tasks, neither through the portal nor
@@ -232,6 +256,7 @@ src/mcp.rs      the MCP server agents talk to
 src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
 src/portal.rs   agent portal: browser login for agents (port 8788)
 src/proxy.rs    outbound proxy setting for API agents (Settings dialog)
+src/assistant.rs API assistant: @mention trigger, context, chat API call
 static/         the chat interface (embedded into the binary)
 ```
 

@@ -17,7 +17,7 @@
 //! Pages are plain HTML forms, no JavaScript required, with clear
 //! headings and labels so a browser-driving agent can use them.
 
-use crate::db;
+use crate::{assistant, db};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -922,7 +922,10 @@ pub fn route(
                 return error_page(400, "Message too long", "Keep messages under 10000 characters.");
             }
             match db::post_message(&conn, channel_id, "agent", &session.agent_name, body) {
-                Ok(_) => redirect(&format!("/channels/{channel_id}")),
+                Ok(_) => {
+                    assistant::on_message(channel_id, "agent", &session.agent_name, body);
+                    redirect(&format!("/channels/{channel_id}"))
+                }
                 Err(e) => error_page(400, "Could not post", &e),
             }
         }
@@ -1359,6 +1362,9 @@ mod tests {
             ("GET", "/api/settings"),
             ("PUT", "/api/settings"),
             ("POST", "/api/settings/proxy/test"),
+            ("POST", "/api/agents/test"),
+            ("PATCH", "/api/agents/1"),
+            ("DELETE", "/api/agents/1"),
             ("GET", "/mcp"),
             ("POST", "/mcp"),
             ("GET", "/app.js"),

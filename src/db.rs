@@ -20,6 +20,28 @@ pub fn now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Add a column if an older database does not have it yet.
+/// Table/column/definition are compile-time constants, never user input.
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> DbResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(err)?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(err)?;
+    for existing in columns {
+        if existing.map_err(err)? == column {
+            return Ok(());
+        }
+    }
+    conn.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+        [],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 /// Create the tables if they do not exist yet. Safe to run every start.
 pub fn init(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(
@@ -99,6 +121,24 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         ",
     )
     .map_err(err)?;
+    // Migration (v0.4.0): API agents. `kind` is 'external' (token /
+    // portal / MCP, the original kind) or 'api' (DevSquad itself
+    // calls an OpenAI-compatible chat API when the agent is
+    // @mentioned). The API key lives only in this local database;
+    // it is never returned by list_agents or any other response
+    // (only has_key + a last-4 hint), never logged, and the portal
+    // and MCP have no route/tool that can read it.
+    for (column, definition) in [
+        ("kind", "TEXT NOT NULL DEFAULT 'external'"),
+        ("api_base_url", "TEXT NOT NULL DEFAULT ''"),
+        ("api_model", "TEXT NOT NULL DEFAULT ''"),
+        ("api_key", "TEXT NOT NULL DEFAULT ''"),
+        ("api_status", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        ensure_column(conn, "agents", column, definition)?;
+    }
+    // A crash mid-reply must not leave an agent "thinking" forever.
+    let _ = conn.execute("UPDATE agents SET api_status = '' WHERE api_status != ''", []);
     // Migration (v0.3.4, extended v0.3.5): every existing project gets
     // a #rules channel with the how-we-work message, exactly once, and
     // projects seeded before v0.3.5 get the questions rule appended
@@ -554,23 +594,236 @@ pub fn create_agent(conn: &Connection, name: &str) -> DbResult<(i64, String)> {
     Ok((conn.last_insert_rowid(), token))
 }
 
-/// All agents, with a flag saying whether each is a member of this project.
+// ------------------------------------------------------------- API agents
+
+/// An API agent's full config, including the key. Internal use only:
+/// this struct must never be serialised into a response.
+#[derive(Debug, Clone)]
+pub struct ApiAgent {
+    pub id: i64,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+    pub key: String,
+}
+
+/// Masked hint for a stored key: "••••1234" (last 4 chars), or empty
+/// when there is no key. Safe to show in the admin UI.
+pub fn key_hint(key: &str) -> String {
+    let key = key.trim();
+    if key.is_empty() {
+        return String::new();
+    }
+    let tail: String = key.chars().rev().take(4).collect::<String>()
+        .chars().rev().collect();
+    format!("••••{tail}")
+}
+
+/// Validate API agent fields. Returns the normalised (base_url, model):
+/// base URL trimmed with no trailing slash. The key itself is only
+/// checked for presence/shape here; it is stored as given (trimmed).
+pub fn validate_api_config(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    require_key: bool,
+) -> DbResult<(String, String)> {
+    let base_url = base_url.trim().trim_end_matches('/').to_string();
+    let model = model.trim().to_string();
+    let key = key.trim();
+    if !(base_url.starts_with("https://") || base_url.starts_with("http://")) {
+        return Err("base URL must start with https:// (or http:// for a local test server)".into());
+    }
+    if base_url.contains(char::is_whitespace) || base_url.contains('@') {
+        return Err("base URL must not contain spaces or credentials".into());
+    }
+    if base_url.len() > 300 {
+        return Err("base URL is too long".into());
+    }
+    if model.is_empty() {
+        return Err("model is empty — pick or type a model id".into());
+    }
+    if model.chars().count() > 200 || model.contains(char::is_whitespace) {
+        return Err("model id must be one word, max 200 characters".into());
+    }
+    if require_key && key.is_empty() {
+        return Err("API key is empty — paste the key from build.nvidia.com".into());
+    }
+    if key.len() > 500 || key.contains(char::is_whitespace) {
+        return Err("that does not look like an API key (spaces or too long)".into());
+    }
+    Ok((base_url, model))
+}
+
+fn validate_agent_name(name: &str) -> DbResult<&str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("agent name is empty".into());
+    }
+    if name.chars().count() > 60 {
+        return Err("agent name is too long (max 60 characters)".into());
+    }
+    Ok(name)
+}
+
+/// Create an API agent. It gets a random token hash nobody knows, so
+/// it can never log in through the portal or MCP — DevSquad calls its
+/// API directly when it is @mentioned.
+pub fn create_api_agent(
+    conn: &Connection,
+    name: &str,
+    base_url: &str,
+    model: &str,
+    key: &str,
+) -> DbResult<i64> {
+    let name = validate_agent_name(name)?;
+    let (base_url, model) = validate_api_config(base_url, model, key, true)?;
+    conn.execute(
+        "INSERT INTO agents (name, token_hash, created_at, kind, api_base_url, api_model, api_key)
+         VALUES (?1, ?2, ?3, 'api', ?4, ?5, ?6)",
+        params![name, hash_token(&random_hex(32)), now(), base_url, model, key.trim()],
+    )
+    .map_err(err)?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Edit an API agent's base URL / model / key. A blank key keeps the
+/// stored one. Returns false when no such API agent exists.
+pub fn update_api_agent(
+    conn: &Connection,
+    agent_id: i64,
+    base_url: &str,
+    model: &str,
+    key: &str,
+) -> DbResult<bool> {
+    let (base_url, model) = validate_api_config(base_url, model, key, false)?;
+    let changed = if key.trim().is_empty() {
+        conn.execute(
+            "UPDATE agents SET api_base_url = ?1, api_model = ?2
+             WHERE id = ?3 AND kind = 'api'",
+            params![base_url, model, agent_id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE agents SET api_base_url = ?1, api_model = ?2, api_key = ?3
+             WHERE id = ?4 AND kind = 'api'",
+            params![base_url, model, key.trim(), agent_id],
+        )
+    }
+    .map_err(err)?;
+    Ok(changed > 0)
+}
+
+/// Delete an agent (either kind): memberships and portal sessions go
+/// with it, its tasks become unassigned. Human admin only.
+pub fn delete_agent(conn: &Connection, agent_id: i64) -> DbResult<bool> {
+    let _ = conn.execute(
+        "UPDATE tasks SET assignee_agent_id = NULL WHERE assignee_agent_id = ?1",
+        params![agent_id],
+    );
+    let changed = conn
+        .execute("DELETE FROM agents WHERE id = ?1", params![agent_id])
+        .map_err(err)?;
+    Ok(changed > 0)
+}
+
+/// Full config of one API agent (key included — internal only).
+pub fn get_api_agent(conn: &Connection, agent_id: i64) -> DbResult<Option<ApiAgent>> {
+    conn.query_row(
+        "SELECT id, name, api_base_url, api_model, api_key
+         FROM agents WHERE id = ?1 AND kind = 'api'",
+        params![agent_id],
+        |row| {
+            Ok(ApiAgent {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                base_url: row.get(2)?,
+                model: row.get(3)?,
+                key: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// API agents that are members of a project (mention candidates).
+pub fn api_agents_in_project(conn: &Connection, project_id: i64) -> DbResult<Vec<ApiAgent>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT a.id, a.name, a.api_base_url, a.api_model, a.api_key
+             FROM agents a
+             JOIN project_agents pa ON pa.agent_id = a.id
+             WHERE pa.project_id = ?1 AND a.kind = 'api'
+             ORDER BY a.id",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(params![project_id], |row| {
+            Ok(ApiAgent {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                base_url: row.get(2)?,
+                model: row.get(3)?,
+                key: row.get(4)?,
+            })
+        })
+        .map_err(err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(err)?);
+    }
+    Ok(out)
+}
+
+/// Kind ('external' / 'api') of the agent with this name, if any.
+/// Used for loop prevention: API agents never trigger each other.
+pub fn agent_kind_by_name(conn: &Connection, name: &str) -> DbResult<Option<String>> {
+    conn.query_row(
+        "SELECT kind FROM agents WHERE name = ?1",
+        params![name],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Mark an API agent thinking / idle for the agent card indicator.
+pub fn set_api_status(conn: &Connection, agent_id: i64, status: &str) {
+    let _ = conn.execute(
+        "UPDATE agents SET api_status = ?1 WHERE id = ?2",
+        params![status, agent_id],
+    );
+}
+
+/// All agents, with a flag saying whether each is a member of this
+/// project. Admin UI only. For API agents this includes the model,
+/// base URL, thinking state and a masked key hint — NEVER the key
+/// itself.
 pub fn list_agents(conn: &Connection, project_id: i64) -> DbResult<Value> {
     let mut stmt = conn
         .prepare(
             "SELECT a.id, a.name, a.last_seen_at,
                     EXISTS(SELECT 1 FROM project_agents pa
-                           WHERE pa.agent_id = a.id AND pa.project_id = ?1)
+                           WHERE pa.agent_id = a.id AND pa.project_id = ?1),
+                    a.kind, a.api_base_url, a.api_model, a.api_key, a.api_status
              FROM agents a ORDER BY a.id",
         )
         .map_err(err)?;
     let rows = stmt
         .query_map(params![project_id], |row| {
+            let key = row.get::<_, String>(7)?;
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "name": row.get::<_, String>(1)?,
                 "last_seen_at": row.get::<_, Option<i64>>(2)?,
                 "member": row.get::<_, i64>(3)? != 0,
+                "kind": row.get::<_, String>(4)?,
+                "api_base_url": row.get::<_, String>(5)?,
+                "api_model": row.get::<_, String>(6)?,
+                "has_key": !key.is_empty(),
+                "key_hint": key_hint(&key),
+                "thinking": row.get::<_, String>(8)? == "thinking",
             }))
         })
         .map_err(err)?;
@@ -613,7 +866,7 @@ pub fn agent_can_access_project(
 pub fn agent_by_token(conn: &Connection, token: &str) -> DbResult<Option<(i64, String)>> {
     let found = conn
         .query_row(
-            "SELECT id, name FROM agents WHERE token_hash = ?1",
+            "SELECT id, name FROM agents WHERE token_hash = ?1 AND kind != 'api'",
             params![hash_token(token.trim())],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
@@ -1260,5 +1513,87 @@ mod tests {
         // Re-running init (a restart) keeps the saved settings.
         init(&conn).unwrap();
         assert_eq!(get_proxy_config(&conn).unwrap().host, "192.168.1.101");
+    }
+
+    #[test]
+    fn api_agent_crud_masking_and_no_token_login() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let nova_id = create_api_agent(
+            &conn,
+            "Nova",
+            "https://integrate.api.nvidia.com/v1/",
+            "nvidia/nemotron-3-super-120b-a12b",
+            "nvapi-secretkey1234",
+        )
+        .unwrap();
+        add_agent_to_project(&conn, project_id, nova_id).unwrap();
+
+        // list_agents exposes model + masked hint, never the key.
+        let agents = list_agents(&conn, project_id).unwrap();
+        let text = agents.to_string();
+        assert!(!text.contains("nvapi-secretkey1234"), "{text}");
+        let nova = agents
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "Nova")
+            .unwrap()
+            .clone();
+        assert_eq!(nova["kind"], "api");
+        assert_eq!(nova["has_key"], true);
+        assert_eq!(nova["key_hint"], "••••1234");
+        assert_eq!(nova["api_base_url"], "https://integrate.api.nvidia.com/v1");
+        assert_eq!(nova["thinking"], false);
+
+        // Internal config has the key; the agent cannot log in by token.
+        let config = get_api_agent(&conn, nova_id).unwrap().unwrap();
+        assert_eq!(config.key, "nvapi-secretkey1234");
+        assert!(agent_by_token(&conn, "nvapi-secretkey1234").unwrap().is_none());
+        assert_eq!(agent_kind_by_name(&conn, "Nova").unwrap().as_deref(), Some("api"));
+
+        // Edit with blank key keeps the stored key; new key replaces.
+        assert!(update_api_agent(&conn, nova_id, "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "").unwrap());
+        assert_eq!(get_api_agent(&conn, nova_id).unwrap().unwrap().key, "nvapi-secretkey1234");
+        assert!(update_api_agent(&conn, nova_id, "https://integrate.api.nvidia.com/v1", "z-ai/glm-5.3-flash", "nvapi-newkey9876").unwrap());
+        assert_eq!(get_api_agent(&conn, nova_id).unwrap().unwrap().key, "nvapi-newkey9876");
+        // Validation: bad base URL / empty key on create / spaces in key.
+        assert!(create_api_agent(&conn, "Bad", "integrate.api.nvidia.com", "m", "k").is_err());
+        assert!(create_api_agent(&conn, "Bad", "https://x.example/v1", "m", "").is_err());
+        assert!(create_api_agent(&conn, "Bad", "https://x.example/v1", "m", "has space").is_err());
+
+        // Thinking flag + delete (tasks unassigned, membership gone).
+        set_api_status(&conn, nova_id, "thinking");
+        let agents = list_agents(&conn, project_id).unwrap();
+        assert_eq!(agents.as_array().unwrap()[0]["thinking"], true);
+        let task_id = create_task(&conn, project_id, "T", "").unwrap();
+        claim_task(&conn, task_id, nova_id).unwrap();
+        assert!(delete_agent(&conn, nova_id).unwrap());
+        assert!(get_api_agent(&conn, nova_id).unwrap().is_none());
+        assert_eq!(list_tasks(&conn, project_id).unwrap().as_array().unwrap()[0]["assignee"], Value::Null);
+        assert!(!delete_agent(&conn, nova_id).unwrap());
+    }
+
+    #[test]
+    fn api_agent_migration_on_pre_v040_database() {
+        // Simulate a v0.3.6 database: agents table without api columns.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                token_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_seen_at INTEGER
+            );
+             INSERT INTO agents (name, token_hash, created_at) VALUES ('Astro', 'x', 1);",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        init(&conn).unwrap(); // idempotent
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let agents = list_agents(&conn, project_id).unwrap();
+        assert_eq!(agents.as_array().unwrap()[0]["kind"], "external");
+        assert_eq!(agents.as_array().unwrap()[0]["has_key"], false);
     }
 }

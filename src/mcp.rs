@@ -5,7 +5,7 @@
 //! transports: HTTP (for remote agents, through Tailscale) and stdio
 //! (for agents running on the same PC).
 
-use crate::db;
+use crate::{assistant, db};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -61,7 +61,7 @@ pub fn handle(
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "devsquad", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work."
+                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work. API assistants (agents with an API badge) live inside DevSquad and answer when @mentioned; they are chat-only and cannot build or claim tasks."
                 }),
             ))
         }
@@ -234,6 +234,7 @@ fn call_tool(
                 .ok_or_else(|| format!("channel {channel_id} not found"))?;
             require_access(conn, agent_id, project_id)?;
             let message_id = db::post_message(conn, channel_id, "agent", agent_name, body)?;
+            assistant::on_message(channel_id, "agent", agent_name, body);
             Ok(json!({ "message_id": message_id }))
         }
         "list_tasks" => {

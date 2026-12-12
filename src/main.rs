@@ -14,6 +14,7 @@
 //!                         or $DEVSQUAD_PORTAL_PORT)
 //!   --token <token> agent token for mcp-stdio
 
+mod assistant;
 mod db;
 mod mcp;
 mod portal;
@@ -128,7 +129,7 @@ fn open_db(path: &PathBuf) -> Connection {
 
 /// MCP over stdin/stdout: one JSON-RPC message per line.
 /// This is how agents running on the same PC connect.
-fn run_mcp_stdio(conn: Connection, token: Option<String>) {
+fn run_mcp_stdio(shared: Arc<Mutex<Connection>>, token: Option<String>) {
     let token = match token {
         Some(token) if !token.trim().is_empty() => token,
         _ => {
@@ -136,7 +137,11 @@ fn run_mcp_stdio(conn: Connection, token: Option<String>) {
             std::process::exit(2);
         }
     };
-    let agent = match db::agent_by_token(&conn, &token) {
+    let agent = {
+        let conn = shared.lock().unwrap();
+        db::agent_by_token(&conn, &token)
+    };
+    let agent = match agent {
         Ok(Some(agent)) => agent,
         Ok(None) => {
             eprintln!("invalid agent token");
@@ -162,7 +167,11 @@ fn run_mcp_stdio(conn: Connection, token: Option<String>) {
             Ok(request) => request,
             Err(_) => continue,
         };
-        if let Some(response) = mcp::handle(&conn, agent.0, &agent.1, &request) {
+        let response = {
+            let conn = shared.lock().unwrap();
+            mcp::handle(&conn, agent.0, &agent.1, &request)
+        };
+        if let Some(response) = response {
             let _ = writeln!(stdout, "{response}");
             let _ = stdout.flush();
         }
@@ -173,10 +182,13 @@ fn main() {
     let options = parse_args();
     let conn = open_db(&options.db_path);
 
+    let shared = Arc::new(Mutex::new(conn));
+    // The API assistant coordinator: @mentions of API agents are
+    // answered in the background, in both serve and stdio modes.
+    assistant::init(Arc::clone(&shared));
     match options.command.as_str() {
-        "mcp-stdio" => run_mcp_stdio(conn, options.token),
+        "mcp-stdio" => run_mcp_stdio(shared, options.token),
         _ => {
-            let shared = Arc::new(Mutex::new(conn));
             // The agent portal runs on its own port in its own thread.
             // If it cannot start, log it clearly and keep the admin
             // server (chat UI + MCP) running without it.

@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{db, mcp, proxy};
+use crate::{assistant, db, mcp, proxy};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -183,6 +183,58 @@ fn route(
         return json_ok(result.to_json(&config.host, config.port));
     }
 
+    // API agent connection test (admin only). Like the proxy test,
+    // this runs before taking the database lock for the request:
+    // the outbound call can take seconds and chat polling must not
+    // stall behind it. The key comes from the form, or from the
+    // stored agent when editing with the key field left blank. The
+    // key is used for this one call and never echoed back.
+    if matches!(method, Method::Post) && segments == ["api", "agents", "test"] {
+        let (base_url, model, key, proxy) = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            let stored = body
+                .get("agent_id")
+                .and_then(Value::as_i64)
+                .and_then(|id| db::get_api_agent(&conn, id).ok().flatten());
+            let base_url = body
+                .get("api_base_url")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| stored.as_ref().map(|a| a.base_url.clone()))
+                .unwrap_or_default();
+            let model = body
+                .get("api_model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| stored.as_ref().map(|a| a.model.clone()))
+                .unwrap_or_default();
+            let key = body
+                .get("api_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string)
+                .or_else(|| stored.as_ref().map(|a| a.key.clone()))
+                .unwrap_or_default();
+            let proxy = db::get_proxy_config(&conn).unwrap_or_default();
+            (base_url, model, key, proxy)
+        };
+        let (base_url, model) = match db::validate_api_config(&base_url, &model, &key, true) {
+            Ok(valid) => valid,
+            Err(e) => return json_err(400, &e),
+        };
+        return match assistant::test_api(&base_url, &model, &key, &proxy) {
+            Ok(message) => json_ok(json!({ "ok": true, "message": message })),
+            Err(error) => json_ok(json!({
+                "ok": false,
+                "message": format!("❌ {}", error.describe()),
+            })),
+        };
+    }
+
     let conn = match db.lock() {
         Ok(conn) => conn,
         Err(_) => return json_err(500, "database lock poisoned"),
@@ -274,7 +326,10 @@ fn route(
             };
             let text = body.get("body").and_then(Value::as_str).unwrap_or("");
             match db::post_message(&conn, channel_id, "human", "You", text) {
-                Ok(id) => json_ok(json!({ "id": id })),
+                Ok(id) => {
+                    assistant::on_message(channel_id, "human", "You", text);
+                    json_ok(json!({ "id": id }))
+                }
                 Err(e) => json_err(400, &e),
             }
         }
@@ -355,6 +410,23 @@ fn route(
         }
         (Method::Post, ["api", "agents"]) => {
             let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            // API assistant: DevSquad calls its chat API on @mention.
+            // No token is minted or returned; the key goes into the
+            // local database and is never sent back out.
+            if body.get("kind").and_then(Value::as_str) == Some("api") {
+                let base_url = body.get("api_base_url").and_then(Value::as_str).unwrap_or("");
+                let model = body.get("api_model").and_then(Value::as_str).unwrap_or("");
+                let key = body.get("api_key").and_then(Value::as_str).unwrap_or("");
+                return match db::create_api_agent(&conn, name, base_url, model, key) {
+                    Ok(agent_id) => {
+                        if let Some(project_id) = body.get("project_id").and_then(Value::as_i64) {
+                            let _ = db::add_agent_to_project(&conn, project_id, agent_id);
+                        }
+                        json_ok(json!({ "id": agent_id, "kind": "api" }))
+                    }
+                    Err(e) => json_err(400, &e),
+                };
+            }
             match db::create_agent(&conn, name) {
                 Ok((agent_id, token)) => {
                     // Optionally add the new agent straight into a project.
@@ -376,6 +448,34 @@ fn route(
             match db::add_agent_to_project(&conn, project_id, agent_id) {
                 Ok(()) => json_ok(json!({ "ok": true })),
                 Err(e) => json_err(400, &e),
+            }
+        }
+
+        // Edit an API agent (base URL / model / key; blank key keeps
+        // the stored one) and delete any agent. Human admin only:
+        // the portal has no such routes and MCP has no such tools.
+        (Method::Patch, ["api", "agents", agent_id])
+        | (Method::Put, ["api", "agents", agent_id]) => {
+            let Some(agent_id) = parse_id(agent_id) else {
+                return json_err(400, "bad agent id");
+            };
+            let base_url = body.get("api_base_url").and_then(Value::as_str).unwrap_or("");
+            let model = body.get("api_model").and_then(Value::as_str).unwrap_or("");
+            let key = body.get("api_key").and_then(Value::as_str).unwrap_or("");
+            match db::update_api_agent(&conn, agent_id, base_url, model, key) {
+                Ok(true) => json_ok(json!({ "ok": true })),
+                Ok(false) => json_err(404, "API agent not found"),
+                Err(e) => json_err(400, &e),
+            }
+        }
+        (Method::Delete, ["api", "agents", agent_id]) => {
+            let Some(agent_id) = parse_id(agent_id) else {
+                return json_err(400, "bad agent id");
+            };
+            match db::delete_agent(&conn, agent_id) {
+                Ok(true) => json_ok(json!({ "ok": true, "deleted": agent_id })),
+                Ok(false) => json_err(404, "agent not found"),
+                Err(e) => json_err(500, &e),
             }
         }
 
