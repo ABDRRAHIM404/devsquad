@@ -28,6 +28,7 @@ const state = {
   presenceSignature: "",
   messagesById: {}, // id -> message (rendered window only)
   replyTo: null, // message being replied to, or null
+  pendingAttachments: [], // {file, previewUrl} waiting to send
 };
 
 const $ = (id) => document.getElementById(id);
@@ -679,7 +680,8 @@ async function openChannel(channelId) {
     $("chat-purpose").textContent = channel.purpose || "";
   }
   input.disabled = false;
-  $("message-form").querySelector("button").disabled = false;
+  $("message-form").querySelector("button[type=submit]").disabled = false;
+  $("attach-button").disabled = false;
   closeMentionDropdown();
   await Promise.all([loadMessages(true), loadPresence().catch(() => {})]);
   renderPresence();
@@ -716,17 +718,98 @@ $("new-channel").onclick = async () => {
 
 // ------------------------------------------------------------------ messages
 
-// Escape first, then wrap known @Agent mentions in coloured chips.
+// Markdown (v0.6.0, static/markdown.js): XSS-safe renderer with
+// @Agent mention chips in each agent's colour.
 function renderBody(body) {
-  let html = escapeHtml(body);
-  const names = state.agents.map((a) => a.name).sort((a, b) => b.length - a.length);
-  for (const name of names) {
-    const profile = profileFor(name, "agent");
-    const pattern = new RegExp(`(^|[\\s(])@(${escapeRegExp(escapeHtml(name))})(?=$|[\\s.,!?;:)\\]])`, "g");
-    html = html.replace(pattern, (match, before, matched) =>
-      `${before}<span class="mention-chip" style="background:${profile.gradient}">@${matched}</span>`);
+  return renderMarkdown(body, {
+    mentionNames: state.agents.map((a) => a.name),
+    mentionHtml: (name, matched) => {
+      const profile = profileFor(name, "agent");
+      return `<span class="mention-chip" style="background:${profile.gradient}">@${matched}</span>`;
+    },
+  });
+}
+
+function humanSize(size) {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentsHtml(message) {
+  const list = message.attachments || [];
+  if (message.deleted || list.length === 0) return "";
+  const items = list.map((attachment) => {
+    if (attachment.is_image) {
+      return `<a class="attach-img-link" href="${escapeAttr(attachment.url)}" target="_blank" rel="noopener">
+        <img class="attach-img" src="${escapeAttr(attachment.url)}" alt="${escapeAttr(attachment.filename)}" loading="lazy"></a>`;
+    }
+    return `<a class="attach-chip" href="${escapeAttr(attachment.url)}" download>
+      <span aria-hidden="true">📎</span>
+      <span class="attach-name">${escapeHtml(attachment.filename)}</span>
+      <span class="attach-size">${humanSize(attachment.size)}</span></a>`;
+  }).join("");
+  return `<div class="attachments">${items}</div>`;
+}
+
+const QUICK_REACTIONS = ["👍", "✅", "❤️", "😂", "🎉", "👀"];
+const REACTION_PICKER = [
+  "👍", "✅", "❤️", "😂", "🎉", "👀",
+  "🔥", "🚀", "💡", "🙏", "👏", "💯",
+  "🤔", "😮", "😢", "😡", "👎", "❌",
+  "⭐", "📌", "🛠️", "📸", "🧪", "🌙",
+];
+
+function reactionsHtml(message) {
+  const list = message.reactions || [];
+  if (message.deleted || list.length === 0) return "";
+  const pills = list.map((group) => {
+    const mine = (group.reactors || []).some(
+      (r) => r.type === "human" && r.name === "You");
+    const who = (group.reactors || []).map((r) => r.name).join(", ");
+    return `<button type="button" class="reaction-pill${mine ? " mine" : ""}"
+      data-reaction="${escapeAttr(group.emoji)}" title="${escapeAttr(who)}">${group.emoji} ${group.count}</button>`;
+  }).join("");
+  return `<div class="reactions">${pills}</div>`;
+}
+
+async function toggleReaction(message, emoji) {
+  try {
+    const result = await api(`/api/messages/${message.id}/reactions`, {
+      method: "POST",
+      body: JSON.stringify({ emoji }),
+    });
+    message.reactions = result.reactions || [];
+    messagesBox.querySelector(`[data-message-id="${message.id}"]`)
+      ?.replaceWith(messageNode(message, false));
+  } catch (error) { showToast(error.message); }
+}
+
+function closeReactionPicker() {
+  messagesBox.querySelectorAll(".reaction-picker").forEach((node) => node.remove());
+}
+
+function openReactionPicker(message, node) {
+  const already = node.querySelector(".reaction-picker");
+  closeReactionPicker();
+  if (already) return;
+  const picker = document.createElement("div");
+  picker.className = "reaction-picker";
+  picker.setAttribute("role", "menu");
+  picker.setAttribute("aria-label", "Pick a reaction");
+  for (const emoji of REACTION_PICKER) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = emoji;
+    button.title = `React ${emoji}`;
+    button.onclick = (event) => {
+      event.stopPropagation();
+      closeReactionPicker();
+      toggleReaction(message, emoji);
+    };
+    picker.appendChild(button);
   }
-  return html;
+  node.appendChild(picker);
 }
 
 function messageNode(message, animate) {
@@ -754,6 +837,7 @@ function messageNode(message, animate) {
   // chat. Edit only own human messages; delete any (human admin).
   const actions = message.deleted ? "" : `
     <div class="message-actions" role="group" aria-label="Message actions">
+      <button type="button" data-action="react" title="Add reaction" aria-label="Add reaction">😊</button>
       <button type="button" data-action="copy" title="Copy message" aria-label="Copy message">⧉</button>
       <button type="button" data-action="reply" title="Reply" aria-label="Reply">↩</button>
       ${mine ? `<button type="button" data-action="edit" title="Edit message" aria-label="Edit message">✎</button>` : ""}
@@ -768,7 +852,7 @@ function messageNode(message, animate) {
         >${escapeHtml(message.author_name)}</span>
         <span class="time">${formatTime(message.created_at)}</span>${edited}
       </div>
-      <div class="bubble">${quote}<div class="message-body">${bodyHtml}</div></div>
+      <div class="bubble">${quote}<div class="message-body">${bodyHtml}</div>${attachmentsHtml(message)}${reactionsHtml(message)}</div>
     </div>${actions}`;
   // Long-press reveals the action pill on touch screens.
   let pressTimer = null;
@@ -803,11 +887,14 @@ function setReplyTo(message) {
 $("reply-cancel").onclick = () => setReplyTo(null);
 
 async function copyMessage(message) {
+  const names = (message.attachments || []).map((a) => a.filename);
+  const text = [message.body || "", ...names.map((n) => `📎 ${n}`)]
+    .filter(Boolean).join("\n");
   try {
-    await navigator.clipboard.writeText(message.body || "");
+    await navigator.clipboard.writeText(text);
   } catch (_) {
     const helper = document.createElement("textarea");
-    helper.value = message.body || "";
+    helper.value = text;
     document.body.appendChild(helper);
     helper.select();
     document.execCommand("copy");
@@ -866,12 +953,22 @@ async function deleteMessage(message) {
     if (state.replyTo?.id === message.id) setReplyTo(null);
     message.deleted = true;
     message.body = "";
+    message.attachments = [];
+    message.reactions = [];
     messagesBox.querySelector(`[data-message-id="${message.id}"]`)
       ?.replaceWith(messageNode(message, false));
   } catch (error) { showToast(error.message); }
 }
 
 messagesBox.addEventListener("click", (event) => {
+  const pill = event.target.closest(".reaction-pill[data-reaction]");
+  if (pill) {
+    const node = pill.closest(".message");
+    const message = state.messagesById[node?.dataset.messageId];
+    if (message) toggleReaction(message, pill.dataset.reaction);
+    return;
+  }
+  if (!event.target.closest(".reaction-picker")) closeReactionPicker();
   const quote = event.target.closest("[data-quote-target]");
   if (quote) {
     jumpToMessage(Number(quote.dataset.quoteTarget));
@@ -883,7 +980,8 @@ messagesBox.addEventListener("click", (event) => {
   const message = state.messagesById[node?.dataset.messageId];
   if (!message) return;
   node.classList.remove("actions-open");
-  if (button.dataset.action === "copy") copyMessage(message);
+  if (button.dataset.action === "react") openReactionPicker(message, node);
+  else if (button.dataset.action === "copy") copyMessage(message);
   else if (button.dataset.action === "reply") setReplyTo(message);
   else if (button.dataset.action === "edit") startEditMessage(message, node);
   else if (button.dataset.action === "delete") deleteMessage(message);
@@ -1174,20 +1272,129 @@ async function loadMessages(force = false, ownSend = false) {
   }
 }
 
+// ------------------------------------------------------- attachments
+// Button, paste, or drag-drop. Preview chips above the composer;
+// files ride along as multipart on send (max 4, 10 MB each).
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_ATTACHMENTS = 4;
+
+function renderAttachmentTray() {
+  const tray = $("attachment-tray");
+  tray.innerHTML = "";
+  tray.classList.toggle("hidden", state.pendingAttachments.length === 0);
+  state.pendingAttachments.forEach((pending, index) => {
+    const chip = document.createElement("div");
+    chip.className = "pending-attachment";
+    const thumb = pending.previewUrl
+      ? `<img src="${pending.previewUrl}" alt="">`
+      : `<span aria-hidden="true">📎</span>`;
+    chip.innerHTML = `${thumb}
+      <span class="pending-name">${escapeHtml(pending.file.name)}</span>
+      <span class="pending-size">${humanSize(pending.file.size)}</span>
+      <button type="button" class="pending-remove" title="Remove attachment"
+        aria-label="Remove ${escapeAttr(pending.file.name)}">✕</button>`;
+    chip.querySelector(".pending-remove").onclick = () => {
+      if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+      state.pendingAttachments.splice(index, 1);
+      renderAttachmentTray();
+      input.focus();
+    };
+    tray.appendChild(chip);
+  });
+}
+
+function addPendingFiles(files) {
+  for (const file of files) {
+    if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
+      showToast(`Max ${MAX_ATTACHMENTS} attachments per message`);
+      break;
+    }
+    if (file.size === 0) {
+      showToast(`${file.name} is empty`);
+      continue;
+    }
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      showToast(`${file.name} is too large (max 10 MB)`);
+      continue;
+    }
+    state.pendingAttachments.push({
+      file,
+      previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+    });
+  }
+  renderAttachmentTray();
+}
+
+function clearPendingAttachments() {
+  for (const pending of state.pendingAttachments) {
+    if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+  }
+  state.pendingAttachments = [];
+  renderAttachmentTray();
+}
+
+$("attach-button").onclick = () => $("attach-input").click();
+$("attach-input").addEventListener("change", (event) => {
+  addPendingFiles([...event.target.files]);
+  event.target.value = "";
+  input.focus();
+});
+input.addEventListener("paste", (event) => {
+  const files = [...(event.clipboardData?.files || [])];
+  if (files.length > 0) {
+    event.preventDefault();
+    addPendingFiles(files);
+  }
+});
+const chatBox = $("chat");
+chatBox.addEventListener("dragover", (event) => {
+  if ([...(event.dataTransfer?.types || [])].includes("Files")) {
+    event.preventDefault();
+    chatBox.classList.add("drag-over");
+  }
+});
+chatBox.addEventListener("dragleave", (event) => {
+  if (event.target === chatBox) chatBox.classList.remove("drag-over");
+});
+chatBox.addEventListener("drop", (event) => {
+  const files = [...(event.dataTransfer?.files || [])];
+  if (files.length > 0) {
+    event.preventDefault();
+    chatBox.classList.remove("drag-over");
+    addPendingFiles(files);
+    input.focus();
+  }
+});
+
 $("message-form").onsubmit = async (event) => {
   event.preventDefault();
   if (mention.open) return; // Enter picks the mention instead
   const body = input.value.trim();
-  if (!body || !state.channelId) return;
+  const pending = state.pendingAttachments;
+  if ((!body && pending.length === 0) || !state.channelId) return;
   input.value = "";
   autoResizeComposer();
   closeMentionDropdown();
   const replyToId = state.replyTo?.id || null;
   try {
-    await api(`/api/channels/${state.channelId}/messages`, {
-      method: "POST",
-      body: JSON.stringify({ body, reply_to_id: replyToId }),
-    });
+    if (pending.length > 0) {
+      const form = new FormData();
+      form.append("body", body);
+      if (replyToId) form.append("reply_to_id", String(replyToId));
+      for (const item of pending) form.append("files", item.file, item.file.name);
+      const response = await fetch(`/api/channels/${state.channelId}/messages`, {
+        method: "POST",
+        body: form,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `request failed: ${response.status}`);
+      clearPendingAttachments();
+    } else {
+      await api(`/api/channels/${state.channelId}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ body, reply_to_id: replyToId }),
+      });
+    }
     setReplyTo(null);
     await loadMessages(false, true);
     await refreshChannels(); // own message never counts as unread
@@ -1371,9 +1578,20 @@ function insertMentionAtCaret(name) {
   input.setSelectionRange(caret, caret);
 }
 
-document.addEventListener("click", (event) => {
+document.addEventListener("click", async (event) => {
+  const copyButton = event.target.closest(".code-copy");
+  if (copyButton) {
+    const code = copyButton.closest(".code-block")?.querySelector("code")?.textContent || "";
+    try { await navigator.clipboard.writeText(code); } catch (_) { /* clipboard unavailable */ }
+    copyButton.textContent = "Copied";
+    setTimeout(() => { copyButton.textContent = "Copy"; }, 1400);
+    return;
+  }
   const target = event.target.closest("[data-mention]");
   if (target) insertMentionAtCaret(target.dataset.mention);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeReactionPicker();
 });
 
 input.addEventListener("input", () => {
@@ -1431,13 +1649,13 @@ async function loadTasks() {
     const div = document.createElement("div");
     div.className = "task";
     let html = `
-      <div class="task-title">#${task.id} ${escapeHtml(task.title)}
+      <div class="task-title">#${task.id} ${renderBody(task.title)}
         <span class="status status-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>
       </div>
       <div class="task-meta">${task.assignee ? "Working: " + escapeHtml(task.assignee) : "Unassigned"}</div>`;
-    if (task.description) html += `<div class="task-meta">${escapeHtml(task.description)}</div>`;
+    if (task.description) html += `<div class="task-meta">${renderBody(task.description)}</div>`;
     if (task.status === "review" && task.submission) {
-      html += `<div class="submission">${escapeHtml(task.submission)}</div>`;
+      html += `<div class="submission">${renderBody(task.submission)}</div>`;
     }
     div.innerHTML = html;
     const actions = document.createElement("div");

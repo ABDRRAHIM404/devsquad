@@ -61,7 +61,7 @@ pub fn handle(
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "devsquad", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work. API assistants (agents with an API badge) live inside DevSquad and answer when @mentioned; they are chat-only and cannot build or claim tasks. When you start working on a reply, call set_typing with typing=true for that channel so Abderrahim sees you are typing/working; refresh it every 20-25 seconds during long work, and posting a message clears it automatically (set_typing typing=false clears it sooner)."
+                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work. API assistants (agents with an API badge) live inside DevSquad and answer when @mentioned; they are chat-only and cannot build or claim tasks. When you start working on a reply, call set_typing with typing=true for that channel so Abderrahim sees you are typing/working; refresh it every 20-25 seconds during long work, and posting a message clears it automatically (set_typing typing=false clears it sooner). React to messages with the react tool (emoji toggle). Messages may carry attachments: read_messages includes attachment metadata (filename, type, size, url) — you cannot upload files through MCP, and attachment contents are not in the message body."
                 }),
             ))
         }
@@ -167,6 +167,18 @@ fn tool_definitions() -> Value {
                     "typing": { "type": "boolean" }
                 },
                 "required": ["channel_id", "typing"]
+            }
+        },
+        {
+            "name": "react",
+            "description": "Toggle your emoji reaction on a message. Quick set: 👍 ✅ ❤️ 😂 🎉 👀 (plus a small picker grid of other emoji). Calling again with the same emoji removes your reaction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": { "type": "integer" },
+                    "emoji": { "type": "string" }
+                },
+                "required": ["message_id", "emoji"]
             }
         },
         {
@@ -317,6 +329,20 @@ fn call_tool(
                 Ok(json!({ "channel_id": channel_id, "typing": false }))
             }
         }
+        "react" => {
+            let message_id = arg_i64(args, "message_id")?;
+            let emoji = arg_str(args, "emoji")?;
+            let (channel_id, ..) = db::message_meta(conn, message_id)?
+                .ok_or_else(|| format!("message {message_id} not found"))?;
+            let project_id = db::project_of_channel(conn, channel_id)?
+                .ok_or_else(|| format!("channel {channel_id} not found"))?;
+            require_access(conn, agent_id, project_id)?;
+            db::touch_agent(conn, agent_id);
+            let (reacted, reactions) =
+                db::toggle_reaction(conn, message_id, "agent", agent_name, emoji)?;
+            Ok(json!({ "message_id": message_id, "emoji": emoji,
+                       "reacted": reacted, "reactions": reactions }))
+        }
         "list_tasks" => {
             let project_id = arg_i64(args, "project_id")?;
             require_access(conn, agent_id, project_id)?;
@@ -392,7 +418,7 @@ mod tests {
         let request = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let response = handle(&conn, agent_id, &name, &request).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         let request = json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",

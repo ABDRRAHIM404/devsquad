@@ -108,6 +108,29 @@ fn truncate(text: &str, max_chars: usize) -> String {
     }
 }
 
+/// Attachment note for context packs: names/types only — the API
+/// assistant has no vision/file access in v1 and must say so.
+fn attachment_note(message: &Value) -> String {
+    let Some(list) = message["attachments"].as_array() else {
+        return String::new();
+    };
+    if list.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = list.iter().map(|a| {
+        format!(
+            "{} ({}, {} bytes)",
+            a["filename"].as_str().unwrap_or("file"),
+            a["content_type"].as_str().unwrap_or("file"),
+            a["size"].as_i64().unwrap_or(0),
+        )
+    }).collect();
+    format!(
+        " [attachments: {} — you cannot view attachment contents; say so if asked about them]",
+        names.join(", ")
+    )
+}
+
 fn channel_text(conn: &rusqlite::Connection, project_id: i64, name: &str, limit: i64) -> String {
     let channels = db::list_channels(conn, project_id).unwrap_or_else(|_| json!([]));
     let channel_id = channels
@@ -127,7 +150,7 @@ fn channel_text(conn: &rusqlite::Connection, project_id: i64, name: &str, limit:
         for message in list {
             let author = message["author_name"].as_str().unwrap_or("?");
             let body = message["body"].as_str().unwrap_or("");
-            out.push_str(&format!("{author}: {}\n\n", truncate(body, 3000)));
+            out.push_str(&format!("{author}: {}{}\n\n", truncate(body, 3000), attachment_note(message)));
         }
     }
     out
@@ -230,7 +253,11 @@ pub fn build_messages_mode(
     if let Some(list) = recent.as_array() {
         for message in list {
             let author = message["author_name"].as_str().unwrap_or("?");
-            let body = truncate(message["body"].as_str().unwrap_or(""), 2500);
+            let body = format!(
+                "{}{}",
+                truncate(message["body"].as_str().unwrap_or(""), 2500),
+                attachment_note(message)
+            );
             if author == agent.name && message["author_type"].as_str() == Some("agent") {
                 messages.push(json!({ "role": "assistant", "content": body }));
             } else {
@@ -445,7 +472,12 @@ fn compact_message(message: &Value, max_body: usize) -> Value {
     json!({
         "id": message["id"],
         "author": message["author_name"],
-        "body": truncate(message["body"].as_str().unwrap_or(""), max_body),
+        "body": format!(
+            "{}{}",
+            truncate(message["body"].as_str().unwrap_or(""), max_body),
+            attachment_note(message)
+        ),
+        "attachments": message["attachments"],
         "created_at": message["created_at"],
     })
 }

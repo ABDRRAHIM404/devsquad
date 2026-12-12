@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{assistant, avatars, db, mcp, proxy, wake};
+use crate::{assistant, attachments, avatars, db, mcp, proxy, wake};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -19,6 +19,7 @@ pub type SharedDb = Arc<Mutex<Connection>>;
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const STYLE_CSS: &str = include_str!("../static/style.css");
 const APP_JS: &str = include_str!("../static/app.js");
+const MARKDOWN_JS: &str = include_str!("../static/markdown.js");
 
 static ADMIN_PORT: AtomicU16 = AtomicU16::new(8787);
 
@@ -65,9 +66,20 @@ fn handle_request(db: &SharedDb, mut request: Request) {
         None => (url.clone(), String::new()),
     };
 
-    // Read the body up front (POST endpoints need it).
-    let mut body = String::new();
-    let _ = request.as_reader().take(1_000_000).read_to_string(&mut body);
+    // Read the body up front (POST endpoints need it). Binary-safe:
+    // attachment uploads are multipart; everything else is JSON.
+    let content_type = request
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().to_ascii_lowercase() == "content-type")
+        .map(|h| h.value.as_str().to_string())
+        .unwrap_or_default();
+    let mut raw_body: Vec<u8> = Vec::new();
+    let _ = request
+        .as_reader()
+        .take((attachments::MAX_UPLOAD_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut raw_body);
+    let body = String::from_utf8_lossy(&raw_body).into_owned();
     let json_body: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
 
     let auth_token = request
@@ -100,6 +112,37 @@ fn handle_request(db: &SharedDb, mut request: Request) {
                 return;
             }
         }
+    }
+
+    // Attachment download (admin port only; portal has its own
+    // member-checked route). Images inline, everything else as a
+    // download with nosniff so uploads can never become pages.
+    if matches!(method, Method::Get)
+        && segments.len() == 3
+        && segments[0] == "api"
+        && segments[1] == "attachments"
+    {
+        let response = attachment_download(db, segments[2]);
+        let _ = request.respond(response);
+        return;
+    }
+
+    // Post a message with attachments (multipart form).
+    if matches!(method, Method::Post)
+        && segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "channels"
+        && segments[3] == "messages"
+        && content_type.to_ascii_lowercase().starts_with("multipart/form-data")
+    {
+        let (status, payload) = post_message_multipart(db, segments[2], &content_type, &raw_body);
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+            .expect("valid header");
+        let response = Response::from_string(payload)
+            .with_status_code(StatusCode(status))
+            .with_header(header);
+        let _ = request.respond(response);
+        return;
     }
 
     let (status, content_type, payload) = route(
@@ -248,6 +291,94 @@ fn proxy_config_from_body(
         host,
         port,
     })
+}
+
+fn attachment_download(db: &SharedDb, id_segment: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    let error = |status: u16, message: &str| {
+        let header = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
+            .expect("valid header");
+        Response::from_data(json!({ "error": message }).to_string().into_bytes())
+            .with_status_code(StatusCode(status))
+            .with_header(header)
+    };
+    let Some(attachment_id) = parse_id(id_segment) else {
+        return error(400, "bad attachment id");
+    };
+    let record = {
+        let conn = match db.lock() {
+            Ok(conn) => conn,
+            Err(_) => return error(500, "database lock poisoned"),
+        };
+        match db::get_attachment(&conn, attachment_id) {
+            Ok(Some(record)) if !record.deleted => record,
+            Ok(_) => return error(404, "attachment not found"),
+            Err(e) => return error(500, &e),
+        }
+    };
+    let bytes = match attachments::read_stored(&record.stored_name) {
+        Ok(bytes) => bytes,
+        Err(e) => return error(404, &e),
+    };
+    let disposition = if attachments::is_image(&record.content_type) {
+        format!("inline; filename=\"{}\"", record.filename)
+    } else {
+        format!("attachment; filename=\"{}\"", record.filename)
+    };
+    let mut response = Response::from_data(bytes).with_status_code(StatusCode(200));
+    for (name, value) in [
+        ("Content-Type", record.content_type.as_str()),
+        ("Content-Disposition", disposition.as_str()),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Cache-Control", "private, max-age=86400"),
+    ] {
+        if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
+            response.add_header(header);
+        }
+    }
+    response
+}
+
+fn post_message_multipart(
+    db: &SharedDb,
+    channel_segment: &str,
+    content_type: &str,
+    raw_body: &[u8],
+) -> (u16, String) {
+    let fail = |status: u16, message: &str| {
+        (status, json!({ "error": message }).to_string())
+    };
+    let Some(channel_id) = parse_id(channel_segment) else {
+        return fail(400, "bad channel id");
+    };
+    if raw_body.len() > attachments::MAX_UPLOAD_REQUEST_BYTES {
+        return fail(413, "upload too large (max 10 MB per file, 4 files)");
+    }
+    let form = match attachments::parse_multipart(content_type, raw_body) {
+        Ok(form) => form,
+        Err(e) => return fail(400, &e),
+    };
+    let text = form.fields.get("body").cloned().unwrap_or_default();
+    let reply_to_id = form
+        .fields
+        .get("reply_to_id")
+        .and_then(|value| value.parse::<i64>().ok());
+    let stored = match attachments::store_uploads(&form.files) {
+        Ok(stored) => stored,
+        Err(e) => return fail(400, &e),
+    };
+    let conn = match db.lock() {
+        Ok(conn) => conn,
+        Err(_) => return fail(500, "database lock poisoned"),
+    };
+    match db::post_message_with_attachments(
+        &conn, channel_id, "human", "You", &text, reply_to_id, &stored,
+    ) {
+        Ok((id, final_body)) => {
+            assistant::on_message(channel_id, "human", "You", &final_body);
+            (200, json!({ "id": id }).to_string())
+        }
+        Err(e) => fail(400, &e),
+    }
 }
 
 fn route(
@@ -659,6 +790,9 @@ fn route(
         (Method::Get, ["app.js"]) => {
             (200, "application/javascript; charset=utf-8", APP_JS.to_string())
         }
+        (Method::Get, ["markdown.js"]) => {
+            (200, "application/javascript; charset=utf-8", MARKDOWN_JS.to_string())
+        }
         (Method::Get, ["health"]) => json_ok(json!({ "ok": true, "app": "devsquad" })),
 
         // ------------------------------------------------------------ MCP
@@ -793,6 +927,19 @@ fn route(
             let text = body.get("body").and_then(Value::as_str).unwrap_or("");
             match db::edit_message(&conn, message_id, "human", "You", text) {
                 Ok(()) => json_ok(json!({ "ok": true })),
+                Err(e) => json_err(400, &e),
+            }
+        }
+        // Toggle the human's emoji reaction on a message.
+        (Method::Post, ["api", "messages", message_id, "reactions"]) => {
+            let Some(message_id) = parse_id(message_id) else {
+                return json_err(400, "bad message id");
+            };
+            let emoji = body.get("emoji").and_then(Value::as_str).unwrap_or("");
+            match db::toggle_reaction(&conn, message_id, "human", "You", emoji) {
+                Ok((reacted, reactions)) => json_ok(json!({
+                    "ok": true, "reacted": reacted, "reactions": reactions,
+                })),
                 Err(e) => json_err(400, &e),
             }
         }

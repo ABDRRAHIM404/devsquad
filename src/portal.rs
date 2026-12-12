@@ -17,7 +17,7 @@
 //! Pages are plain HTML forms, no JavaScript required, with clear
 //! headings and labels so a browser-driving agent can use them.
 
-use crate::{assistant, avatars, db};
+use crate::{assistant, attachments, avatars, db, markdown};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -134,9 +134,21 @@ fn handle_request(db: &SharedDb, limiter: &LoginLimiter, mut request: Request) {
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
 
-    let mut body = String::new();
-    let _ = request.as_reader().take(1_000_000).read_to_string(&mut body);
-    let form = parse_form(&body);
+    let content_type = header_value(&request, "content-type").unwrap_or_default();
+    let mut raw_body: Vec<u8> = Vec::new();
+    let _ = request
+        .as_reader()
+        .take((attachments::MAX_UPLOAD_REQUEST_BYTES + 1) as u64)
+        .read_to_end(&mut raw_body);
+    let (form, uploads) =
+        if content_type.to_ascii_lowercase().starts_with("multipart/form-data") {
+            match attachments::parse_multipart(&content_type, &raw_body) {
+                Ok(parsed) => (parsed.fields, parsed.files),
+                Err(_) => (HashMap::new(), Vec::new()),
+            }
+        } else {
+            (parse_form(&String::from_utf8_lossy(&raw_body)), Vec::new())
+        };
 
     let cookie_header = header_value(&request, "cookie").unwrap_or_default();
     let session_cookie = parse_cookie(&cookie_header, SESSION_COOKIE);
@@ -163,12 +175,13 @@ fn handle_request(db: &SharedDb, limiter: &LoginLimiter, mut request: Request) {
         _ => "OTHER",
     };
 
-    let result = route(
+    let result = route_with_uploads(
         db,
         limiter,
         method_str,
         &path,
         &form,
+        &uploads,
         session_cookie.as_deref(),
         &client_ip,
         https,
@@ -413,7 +426,7 @@ button{padding:.6rem 1.2rem;font:inherit;font-weight:650;cursor:pointer;border-r
 button:hover{background:linear-gradient(135deg,#a78bfa,#3b82f6)}.msg{border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:.7rem 1rem;margin:.7rem 0;background:linear-gradient(155deg,rgba(255,255,255,.15),rgba(255,255,255,.05));box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}\
 .msg .meta{color:rgba(226,232,255,.62);font-size:.85em}.msg .body{white-space:pre-wrap;word-break:break-word}\
 .error{color:#fda4af;font-weight:650}.note{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:.9rem 1.1rem}\
-li{margin:.4rem 0}label{font-weight:650}";
+li{margin:.4rem 0}label{font-weight:650}.md-p{margin:.35rem 0}.md-heading{margin:.6rem 0 .3rem}.md-list{margin:.35rem 0;padding-left:1.4rem}.md-quote{border-left:3px solid rgba(196,181,253,.7);margin:.4rem 0;padding:.2rem .8rem;color:rgba(226,232,255,.85)}code{background:rgba(0,0,0,.35);border-radius:6px;padding:.08rem .35rem;font-size:.92em}.code-block{position:relative;background:rgba(0,0,0,.4);border:1px solid rgba(255,255,255,.18);border-radius:12px;padding:.6rem .8rem;margin:.5rem 0;overflow-x:auto}.code-block pre{margin:0}.code-lang{color:rgba(226,232,255,.6);font-size:.8em}.attach-img{max-width:100%;max-height:420px;border-radius:14px;display:block;margin:.5rem 0}.attach-chip{display:inline-block;border:1px solid rgba(255,255,255,.3);border-radius:12px;padding:.45rem .8rem;margin:.3rem .3rem .3rem 0;background:rgba(255,255,255,.08)}.reactions{margin-top:.45rem}.reaction-form{display:inline-block;margin:0 .25rem .25rem 0}.reaction-form button{padding:.18rem .6rem;border-radius:999px;font-size:.92em;background:rgba(255,255,255,.12)}.reaction-form button.mine{background:linear-gradient(135deg,#8b5cf6,#2563eb)}";
 
 fn page(title: &str, content: &str) -> String {
     format!(
@@ -640,6 +653,95 @@ fn project_page(
     )
 }
 
+fn human_size(size: i64) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// Inline images + download chips for one message's attachments.
+fn attachments_html(message: &Value) -> String {
+    let mut html = String::new();
+    if let Some(list) = message.get("attachments").and_then(Value::as_array) {
+        for attachment in list {
+            let url = str_field(attachment, "portal_url");
+            let filename = str_field(attachment, "filename");
+            let size = attachment.get("size").and_then(Value::as_i64).unwrap_or(0);
+            if attachment.get("is_image").and_then(Value::as_bool).unwrap_or(false) {
+                html.push_str(&format!(
+                    "<a href=\"{}\" target=\"_blank\" rel=\"noopener\">\
+                     <img class=\"attach-img\" src=\"{}\" alt=\"{}\" loading=\"lazy\"></a>",
+                    escape(url), escape(url), escape(filename)
+                ));
+            } else {
+                html.push_str(&format!(
+                    "<a class=\"attach-chip\" href=\"{}\" download>📎 {} ({})</a>",
+                    escape(url), escape(filename), human_size(size)
+                ));
+            }
+        }
+    }
+    html
+}
+
+/// Reaction pills (toggle forms) + quick-add row, no JS needed.
+fn reactions_html(message: &Value, session: &Session, csrf: &str) -> String {
+    let message_id = message.get("id").and_then(Value::as_i64).unwrap_or(0);
+    let deleted = message.get("deleted").and_then(Value::as_bool).unwrap_or(false);
+    if deleted {
+        return String::new();
+    }
+    let mut html = String::from("<div class=\"reactions\">");
+    let mut mine: Vec<String> = Vec::new();
+    if let Some(list) = message.get("reactions").and_then(Value::as_array) {
+        for group in list {
+            let emoji = str_field(group, "emoji");
+            let count = group.get("count").and_then(Value::as_i64).unwrap_or(0);
+            let reactors: Vec<String> = group
+                .get("reactors")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().map(|r| str_field(r, "name").to_string()).collect())
+                .unwrap_or_default();
+            let is_mine = group
+                .get("reactors")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().any(|r| {
+                    str_field(r, "type") == "agent" && str_field(r, "name") == session.agent_name
+                }))
+                .unwrap_or(false);
+            if is_mine {
+                mine.push(emoji.to_string());
+            }
+            html.push_str(&format!(
+                "<form class=\"reaction-form\" method=\"post\" action=\"/messages/{message_id}/react\">\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                 <input type=\"hidden\" name=\"emoji\" value=\"{}\">\
+                 <button type=\"submit\"{} title=\"{}\">{emoji} {count}</button></form>",
+                escape(emoji),
+                if is_mine { " class=\"mine\"" } else { "" },
+                escape(&reactors.join(", ")),
+            ));
+        }
+    }
+    for emoji in ["👍", "✅", "❤️", "😂", "🎉", "👀"] {
+        if mine.iter().any(|e| e == emoji) {
+            continue;
+        }
+        html.push_str(&format!(
+            "<form class=\"reaction-form\" method=\"post\" action=\"/messages/{message_id}/react\">\
+             <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+             <input type=\"hidden\" name=\"emoji\" value=\"{emoji}\">\
+             <button type=\"submit\" title=\"React {emoji}\">{emoji}</button></form>"
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
 fn channel_page(
     conn: &Connection,
     session: &Session,
@@ -677,8 +779,10 @@ fn channel_page(
             let body_html = if deleted {
                 "<em>message deleted</em>".to_string()
             } else {
-                escape(body)
+                markdown::render(body)
             };
+            let attach_html = if deleted { String::new() } else { attachments_html(message) };
+            let react_html = reactions_html(message, session, &csrf);
             let edited_html = if edited && !deleted {
                 " <span class=\"meta\">(edited)</span>"
             } else {
@@ -691,11 +795,13 @@ fn channel_page(
             } else {
                 format!(
                     "<details><summary>Reply</summary>\
-                     <form method=\"post\" action=\"/channels/{channel_id}/messages\">\
+                     <form method=\"post\" enctype=\"multipart/form-data\" action=\"/channels/{channel_id}/messages\">\
                      <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
                      <input type=\"hidden\" name=\"reply_to_id\" value=\"{message_id}\">\
                      <p><label>Reply to {}<br>\
-                     <textarea name=\"body\" rows=\"3\" maxlength=\"{MAX_FIELD_LEN}\" required></textarea></label></p>\
+                     <textarea name=\"body\" rows=\"3\" maxlength=\"{MAX_FIELD_LEN}\"></textarea></label></p>\
+                     <p><label>Attach files (max 4, 10 MB each)<br>\
+                     <input type=\"file\" name=\"files\" multiple></label></p>\
                      <p><button type=\"submit\">Post reply</button></p></form></details>",
                     escape(author)
                 )
@@ -726,7 +832,7 @@ fn channel_page(
             };
             message_html.push_str(&format!(
                 "<div class=\"msg\" id=\"message-{message_id}\"><div class=\"meta\">{}<strong>{}</strong> ({}) — {}{}</div>\
-                 {quote_html}<div class=\"body\">{body_html}</div>{reply_form}{edit_form}{delete_form}</div>",
+                 {quote_html}<div class=\"body\">{body_html}</div>{attach_html}{react_html}{reply_form}{edit_form}{delete_form}</div>",
                 avatar_img(author, 28),
                 escape(author),
                 escape(author_type),
@@ -788,10 +894,12 @@ fn channel_page(
                  expires after 30 seconds; press again to refresh it while you \
                  work. Posting a message clears it automatically.</p>\n\
                  <h2>Post a message</h2>\n\
-                 <form method=\"post\" action=\"/channels/{channel_id}/messages\">\n\
+                 <form method=\"post\" enctype=\"multipart/form-data\" action=\"/channels/{channel_id}/messages\">\n\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\n\
-                 <p><label for=\"body\">Message</label><br>\n\
-                 <textarea id=\"body\" name=\"body\" rows=\"5\" maxlength=\"{MAX_FIELD_LEN}\" required></textarea></p>\n\
+                 <p><label for=\"body\">Message (markdown works: **bold**, `code`, lists, links)</label><br>\n\
+                 <textarea id=\"body\" name=\"body\" rows=\"5\" maxlength=\"{MAX_FIELD_LEN}\"></textarea></p>\n\
+                 <p><label>Attach images/files (max 4, 10 MB each)<br>\n\
+                 <input type=\"file\" name=\"files\" multiple></label></p>\n\
                  <p><button type=\"submit\">Post message</button></p>\n\
                  </form>\n{}",
                 escape(channel_name),
@@ -879,14 +987,14 @@ fn task_page(
                 if description.is_empty() {
                     String::new()
                 } else {
-                    format!("<h2>Description</h2><p>{}</p>\n", escape(description))
+                    format!("<h2>Description</h2>{}\n", markdown::render(description))
                 },
                 if submission.is_empty() {
                     String::new()
                 } else {
                     format!(
                         "<h2>Latest submission</h2><div class=\"msg\"><div class=\"body\">{}</div></div>\n",
-                        escape(submission)
+                        markdown::render(submission)
                     )
                 },
                 logout_form(&form_csrf(session))
@@ -904,12 +1012,28 @@ fn parse_id(segment: &str) -> Option<i64> {
 ///
 /// Only the routes below exist. Anything else — including every admin
 /// route from the main server (/api/..., /mcp, /app.js, ...) — is 404.
+#[allow(dead_code)] // used by tests; handle_request passes uploads
 pub fn route(
     db: &SharedDb,
     limiter: &LoginLimiter,
     method: &str,
     path: &str,
     form: &HashMap<String, String>,
+    session_cookie: Option<&str>,
+    client_ip: &str,
+    https: bool,
+) -> PortalResponse {
+    route_with_uploads(db, limiter, method, path, form, &[], session_cookie, client_ip, https)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn route_with_uploads(
+    db: &SharedDb,
+    limiter: &LoginLimiter,
+    method: &str,
+    path: &str,
+    form: &HashMap<String, String>,
+    uploads: &[attachments::Upload],
     session_cookie: Option<&str>,
     client_ip: &str,
     https: bool,
@@ -1072,8 +1196,8 @@ pub fn route(
                 _ => return not_found_page(),
             }
             let body = form.get("body").map(|s| s.as_str()).unwrap_or("");
-            if body.trim().is_empty() {
-                return error_page(400, "Empty message", "Write a message first.");
+            if body.trim().is_empty() && uploads.is_empty() {
+                return error_page(400, "Empty message", "Write a message or attach a file first.");
             }
             if body.len() > MAX_FIELD_LEN {
                 return error_page(400, "Message too long", "Keep messages under 10000 characters.");
@@ -1081,13 +1205,18 @@ pub fn route(
             let reply_to_id = form
                 .get("reply_to_id")
                 .and_then(|value| value.parse::<i64>().ok());
-            match db::post_message_reply(
+            let stored = match attachments::store_uploads(uploads) {
+                Ok(stored) => stored,
+                Err(e) => return error_page(400, "Attachment problem", &e),
+            };
+            match db::post_message_with_attachments(
                 &conn,
                 channel_id,
                 "agent",
                 &session.agent_name,
                 body,
                 reply_to_id,
+                &stored,
             ) {
                 Ok((_id, final_body)) => {
                     assistant::on_message(channel_id, "agent", &session.agent_name, &final_body);
@@ -1167,6 +1296,77 @@ pub fn route(
             match result {
                 Ok(()) => redirect(&format!("/channels/{channel_id}")),
                 Err(e) => error_page(403, "Not allowed", &e),
+            }
+        }
+
+        // Attachment download: login + project membership required,
+        // non-members get 404. Images inline, rest as downloads.
+        ("GET", ["attachments", attachment_id]) => {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            let Some(attachment_id) = parse_id(attachment_id) else {
+                return not_found_page();
+            };
+            let Ok(Some(record)) = db::get_attachment(&conn, attachment_id) else {
+                return not_found_page();
+            };
+            if record.deleted {
+                return not_found_page();
+            }
+            match db::agent_can_access_project(&conn, session.agent_id, record.project_id) {
+                Ok(true) => {}
+                _ => return not_found_page(),
+            }
+            match attachments::read_stored(&record.stored_name) {
+                Ok(bytes) => {
+                    let disposition = if attachments::is_image(&record.content_type) {
+                        format!("inline; filename=\"{}\"", record.filename)
+                    } else {
+                        format!("attachment; filename=\"{}\"", record.filename)
+                    };
+                    let mut headers = base_headers();
+                    headers.retain(|(name, _)| name != "Content-Type");
+                    headers.push(("Content-Type".into(), record.content_type.clone()));
+                    headers.push(("Content-Disposition".into(), disposition));
+                    PortalResponse {
+                        status: 200,
+                        headers,
+                        body: String::new(),
+                        body_bytes: Some(bytes),
+                    }
+                }
+                Err(_) => not_found_page(),
+            }
+        }
+
+        // Toggle own emoji reaction.
+        ("POST", ["messages", message_id, "react"]) => {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            if !csrf_valid(session, form) {
+                return error_page(403, "Forbidden", "Invalid or missing CSRF token.");
+            }
+            let Some(message_id) = parse_id(message_id) else {
+                return not_found_page();
+            };
+            let Ok(Some((channel_id, _type, _author, _deleted))) =
+                db::message_meta(&conn, message_id)
+            else {
+                return not_found_page();
+            };
+            let Ok(Some(project_id)) = db::project_of_channel(&conn, channel_id) else {
+                return not_found_page();
+            };
+            match db::agent_can_access_project(&conn, session.agent_id, project_id) {
+                Ok(true) => {}
+                _ => return not_found_page(),
+            }
+            let emoji = form.get("emoji").map(|s| s.as_str()).unwrap_or("");
+            match db::toggle_reaction(&conn, message_id, "agent", &session.agent_name, emoji) {
+                Ok(_) => redirect(&format!("/channels/{channel_id}")),
+                Err(e) => error_page(400, "Reaction problem", &e),
             }
         }
 
@@ -1616,6 +1816,9 @@ mod tests {
             ("GET", "/app.js"),
             ("GET", "/style.css"),
             ("GET", "/health"),
+            ("GET", "/api/attachments/1"),
+            ("POST", "/api/messages/1/reactions"),
+            ("GET", "/markdown.js"),
         ] {
             let response = call(&f, method, path, &[], Some(&cookie));
             assert_eq!(response.status, 404, "{method} {path} must be 404 on portal");
@@ -1657,6 +1860,72 @@ mod tests {
         assert_eq!(logout.status, 303);
         let after = call(&f, "GET", "/", &[], Some(&cookie));
         assert_eq!(after.status, 303, "old cookie no longer works");
+    }
+
+    #[test]
+    fn attachments_and_reactions_member_only() {
+        let f = fixture();
+        let dir = std::env::temp_dir().join(format!("devsquad-portal-att-{}", std::process::id()));
+        std::env::set_var("DEVSQUAD_ATTACHMENTS_DIR", &dir);
+        let stored = attachments::store_upload(&dir, &attachments::Upload {
+            filename: "note.txt".into(),
+            content_type: "text/plain".into(),
+            bytes: b"hello attachment".to_vec(),
+        })
+        .unwrap();
+        let (member_attachment, member_message, other_message) = {
+            let conn = f.db.lock().unwrap();
+            let (member_message, _created) = db::post_message_with_attachments(
+                &conn, f.general_id, "human", "You", "**see** file", None,
+                std::slice::from_ref(&stored),
+            )
+            .unwrap();
+            let messages = db::list_messages(&conn, f.general_id, 0, 50).unwrap();
+            let member_attachment = messages.as_array().unwrap().iter()
+                .find(|m| m["id"].as_i64() == Some(member_message))
+                .unwrap()["attachments"][0]["id"].as_i64().unwrap();
+            let other_message = db::post_message(
+                &conn, f.other_general_id, "human", "You", "secret",
+            )
+            .unwrap();
+            (member_attachment, member_message, other_message)
+        };
+        // Anonymous: redirect to login, no bytes.
+        let anon = call(&f, "GET", &format!("/attachments/{member_attachment}"), &[], None);
+        assert_eq!(anon.status, 303);
+        assert!(anon.body_bytes.is_none());
+        let cookie = login_cookie(&f);
+        let download = call(
+            &f, "GET", &format!("/attachments/{member_attachment}"), &[], Some(&cookie),
+        );
+        assert_eq!(download.status, 200);
+        assert_eq!(download.body_bytes.as_deref(), Some(b"hello attachment".as_slice()));
+        assert!(download.headers.iter().any(|(n, v)| n == "Content-Disposition" && v.contains("attachment")));
+        assert!(download.headers.iter().any(|(n, v)| n == "X-Content-Type-Options" && v == "nosniff"));
+        // Channel page renders markdown + attachment chip + reaction row.
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        assert!(channel.body.contains("<strong>see</strong>"), "{}", channel.body);
+        assert!(channel.body.contains("note.txt"));
+        assert!(channel.body.contains("React"));
+        let csrf = csrf_from(&channel.body);
+        // React needs CSRF; member toggle works; non-member 404.
+        let no_csrf = call(&f, "POST", &format!("/messages/{member_message}/react"),
+            &[("emoji", "👍")], Some(&cookie));
+        assert_eq!(no_csrf.status, 403);
+        let reacted = call(&f, "POST", &format!("/messages/{member_message}/react"),
+            &[("csrf", csrf.as_str()), ("emoji", "👍")], Some(&cookie));
+        assert_eq!(reacted.status, 303);
+        let denied = call(&f, "POST", &format!("/messages/{other_message}/react"),
+            &[("csrf", csrf.as_str()), ("emoji", "👍")], Some(&cookie));
+        assert_eq!(denied.status, 404);
+        let conn = f.db.lock().unwrap();
+        let messages = db::list_messages(&conn, f.general_id, 0, 50).unwrap();
+        let reacted_message = messages.as_array().unwrap().iter()
+            .find(|m| m["id"].as_i64() == Some(member_message)).unwrap();
+        assert_eq!(reacted_message["reactions"][0]["emoji"], "👍");
+        assert_eq!(reacted_message["reactions"][0]["reactors"][0]["name"], "Instinct");
+        std::env::remove_var("DEVSQUAD_ATTACHMENTS_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

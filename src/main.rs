@@ -15,6 +15,8 @@
 //!   --token <token> agent token for mcp-stdio
 
 mod assistant;
+mod attachments;
+mod markdown;
 mod avatars;
 mod db;
 mod mcp;
@@ -182,6 +184,7 @@ fn run_mcp_stdio(shared: Arc<Mutex<Connection>>, token: Option<String>) {
 
 fn main() {
     let options = parse_args();
+    attachments::init(&options.db_path);
     let conn = open_db(&options.db_path);
 
     let shared = Arc::new(Mutex::new(conn));

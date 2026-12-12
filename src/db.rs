@@ -129,6 +129,31 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         -- which channel they are working in, since when, and when the
         -- indicator expires if they never post or clear it. This is
         -- ephemeral UI state, not chat history.
+        -- Message attachments (v0.6.0): files on disk next to the DB,
+        -- content-hash names; this row is display metadata only.
+        CREATE TABLE IF NOT EXISTS message_attachments (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            filename     TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            size         INTEGER NOT NULL,
+            sha256       TEXT NOT NULL,
+            stored_name  TEXT NOT NULL,
+            created_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_attachments_message
+            ON message_attachments(message_id);
+
+        -- Emoji reactions (v0.6.0): one row per reactor+emoji toggle.
+        CREATE TABLE IF NOT EXISTS message_reactions (
+            message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            reactor_type TEXT NOT NULL, -- 'human' or 'agent'
+            reactor_name TEXT NOT NULL,
+            emoji        TEXT NOT NULL,
+            created_at   INTEGER NOT NULL,
+            PRIMARY KEY (message_id, reactor_type, reactor_name, emoji)
+        );
+
         CREATE TABLE IF NOT EXISTS agent_presence (
             agent_id   INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
             channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
@@ -170,6 +195,9 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         ("reply_to_id", "INTEGER"),
         ("edited_at", "INTEGER"),
         ("deleted_at", "INTEGER"),
+        // v0.6.0: bumped on edit/delete/reaction so polling syncs
+        // reaction changes inside the rendered window too.
+        ("updated_at", "INTEGER"),
     ] {
         ensure_column(conn, "messages", column, definition)?;
     }
@@ -721,8 +749,20 @@ pub fn post_message_reply(
     body: &str,
     reply_to_id: Option<i64>,
 ) -> DbResult<(i64, String)> {
+    post_message_inner(conn, channel_id, author_type, author_name, body, reply_to_id, false)
+}
+
+fn post_message_inner(
+    conn: &Connection,
+    channel_id: i64,
+    author_type: &str,
+    author_name: &str,
+    body: &str,
+    reply_to_id: Option<i64>,
+    allow_empty: bool,
+) -> DbResult<(i64, String)> {
     let mut body = body.trim().to_string();
-    if body.is_empty() {
+    if body.is_empty() && !allow_empty {
         return Err("message is empty".into());
     }
     if let Some(parent_id) = reply_to_id {
@@ -748,8 +788,8 @@ pub fn post_message_reply(
         }
     }
     conn.execute(
-        "INSERT INTO messages (channel_id, author_type, author_name, body, created_at, reply_to_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO messages (channel_id, author_type, author_name, body, created_at, reply_to_id, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5)",
         params![channel_id, author_type, author_name, body, now(), reply_to_id],
     )
     .map_err(err)?;
@@ -758,6 +798,210 @@ pub fn post_message_reply(
         clear_presence_by_name(conn, channel_id, author_name);
     }
     Ok((message_id, body))
+}
+
+/// Post a message with attachments (v0.6.0). Body may be empty when
+/// files carry the message. Files are already stored on disk.
+pub fn post_message_with_attachments(
+    conn: &Connection,
+    channel_id: i64,
+    author_type: &str,
+    author_name: &str,
+    body: &str,
+    reply_to_id: Option<i64>,
+    attachments: &[crate::attachments::StoredAttachment],
+) -> DbResult<(i64, String)> {
+    if attachments.len() > crate::attachments::MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(format!(
+            "too many attachments (max {} per message)",
+            crate::attachments::MAX_ATTACHMENTS_PER_MESSAGE
+        ));
+    }
+    let (message_id, final_body) = post_message_inner(
+        conn, channel_id, author_type, author_name, body, reply_to_id,
+        !attachments.is_empty(),
+    )?;
+    for attachment in attachments {
+        conn.execute(
+            "INSERT INTO message_attachments
+             (message_id, filename, content_type, size, sha256, stored_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                message_id, attachment.filename, attachment.content_type,
+                attachment.size, attachment.sha256, attachment.stored_name, now()
+            ],
+        )
+        .map_err(err)?;
+    }
+    Ok((message_id, final_body))
+}
+
+#[allow(dead_code)] // full record; callers use a subset today
+pub struct AttachmentRecord {
+    pub id: i64,
+    pub message_id: i64,
+    pub channel_id: i64,
+    pub project_id: i64,
+    pub filename: String,
+    pub content_type: String,
+    pub size: i64,
+    pub stored_name: String,
+    pub deleted: bool,
+}
+
+pub fn get_attachment(conn: &Connection, attachment_id: i64) -> DbResult<Option<AttachmentRecord>> {
+    conn.query_row(
+        "SELECT a.id, a.message_id, m.channel_id, c.project_id, a.filename,
+                a.content_type, a.size, a.stored_name, m.deleted_at IS NOT NULL
+         FROM message_attachments a
+         JOIN messages m ON m.id = a.message_id
+         JOIN channels c ON c.id = m.channel_id
+         WHERE a.id = ?1",
+        params![attachment_id],
+        |row| Ok(AttachmentRecord {
+            id: row.get(0)?,
+            message_id: row.get(1)?,
+            channel_id: row.get(2)?,
+            project_id: row.get(3)?,
+            filename: row.get(4)?,
+            content_type: row.get(5)?,
+            size: row.get(6)?,
+            stored_name: row.get(7)?,
+            deleted: row.get::<_, i64>(8)? != 0,
+        }),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Quick reactions + picker grid. Only these may be stored, so a
+/// reaction is always one known emoji, never arbitrary text.
+pub const REACTION_EMOJIS: [&str; 24] = [
+    "👍", "✅", "❤️", "😂", "🎉", "👀",
+    "🔥", "🚀", "💡", "🙏", "👏", "💯",
+    "🤔", "😮", "😢", "😡", "👎", "❌",
+    "⭐", "📌", "🛠️", "📸", "🧪", "🌙",
+];
+
+/// Toggle one reactor's emoji on a message. Returns
+/// (now_reacted, grouped reactions for the message).
+pub fn toggle_reaction(
+    conn: &Connection,
+    message_id: i64,
+    reactor_type: &str,
+    reactor_name: &str,
+    emoji: &str,
+) -> DbResult<(bool, Value)> {
+    if !REACTION_EMOJIS.contains(&emoji) {
+        return Err(format!("unsupported reaction emoji: {emoji}"));
+    }
+    let Some((_channel, _type, _author, deleted)) = message_meta(conn, message_id)? else {
+        return Err(format!("message {message_id} not found"));
+    };
+    if deleted {
+        return Err("cannot react to a deleted message".into());
+    }
+    let removed = conn.execute(
+        "DELETE FROM message_reactions
+         WHERE message_id = ?1 AND reactor_type = ?2 AND reactor_name = ?3 AND emoji = ?4",
+        params![message_id, reactor_type, reactor_name, emoji],
+    ).map_err(err)?;
+    let reacted = if removed > 0 {
+        false
+    } else {
+        conn.execute(
+            "INSERT INTO message_reactions (message_id, reactor_type, reactor_name, emoji, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![message_id, reactor_type, reactor_name, emoji, now()],
+        ).map_err(err)?;
+        true
+    };
+    conn.execute(
+        "UPDATE messages SET updated_at = ?1 WHERE id = ?2",
+        params![now(), message_id],
+    ).map_err(err)?;
+    let reactions = reactions_for_messages(conn, &[message_id])?
+        .remove(&message_id)
+        .unwrap_or_else(|| Value::Array(vec![]));
+    Ok((reacted, reactions))
+}
+
+/// Grouped reactions per message: [{emoji, count, reactors:[{type,name}]}],
+/// ordered by first reaction.
+pub fn reactions_for_messages(
+    conn: &Connection,
+    message_ids: &[i64],
+) -> DbResult<std::collections::HashMap<i64, Value>> {
+    let mut out: std::collections::HashMap<i64, Vec<Value>> = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = message_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT message_id, emoji, reactor_type, reactor_name FROM message_reactions
+         WHERE message_id IN ({placeholders}) ORDER BY created_at, rowid"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(message_ids.iter()), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    }).map_err(err)?;
+    for row in rows {
+        let (message_id, emoji, reactor_type, reactor_name) = row.map_err(err)?;
+        let groups = out.entry(message_id).or_default();
+        match groups.iter_mut().find(|g| g["emoji"] == emoji) {
+            Some(group) => {
+                group["count"] = json!(group["count"].as_i64().unwrap_or(0) + 1);
+                group["reactors"].as_array_mut().unwrap().push(json!({
+                    "type": reactor_type, "name": reactor_name,
+                }));
+            }
+            None => groups.push(json!({
+                "emoji": emoji,
+                "count": 1,
+                "reactors": [{ "type": reactor_type, "name": reactor_name }],
+            })),
+        }
+    }
+    Ok(out.into_iter().map(|(id, groups)| (id, Value::Array(groups))).collect())
+}
+
+/// Attachment metadata per message (never file bytes).
+pub fn attachments_for_messages(
+    conn: &Connection,
+    message_ids: &[i64],
+) -> DbResult<std::collections::HashMap<i64, Value>> {
+    let mut out: std::collections::HashMap<i64, Vec<Value>> = std::collections::HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let placeholders = message_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "SELECT id, message_id, filename, content_type, size FROM message_attachments
+         WHERE message_id IN ({placeholders}) ORDER BY id"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(message_ids.iter()), |row| {
+        let id = row.get::<_, i64>(0)?;
+        Ok((row.get::<_, i64>(1)?, json!({
+            "id": id,
+            "filename": row.get::<_, String>(2)?,
+            "content_type": row.get::<_, String>(3)?,
+            "size": row.get::<_, i64>(4)?,
+            "is_image": crate::attachments::is_image(&row.get::<_, String>(3)?),
+            "url": format!("/api/attachments/{id}"),
+            "portal_url": format!("/attachments/{id}"),
+        })))
+    }).map_err(err)?;
+    for row in rows {
+        let (message_id, attachment) = row.map_err(err)?;
+        out.entry(message_id).or_default().push(attachment);
+    }
+    Ok(out.into_iter().map(|(id, list)| (id, Value::Array(list))).collect())
 }
 
 /// One message's ownership/location metadata, for edit/delete checks.
@@ -798,7 +1042,7 @@ pub fn edit_message(
         return Err("you can only edit your own messages".into());
     }
     conn.execute(
-        "UPDATE messages SET body = ?1, edited_at = ?2 WHERE id = ?3",
+        "UPDATE messages SET body = ?1, edited_at = ?2, updated_at = ?2 WHERE id = ?3",
         params![new_body, now(), message_id],
     )
     .map_err(err)?;
@@ -826,7 +1070,7 @@ pub fn delete_message(
         return Err("you can only delete your own messages".into());
     }
     conn.execute(
-        "UPDATE messages SET deleted_at = ?1 WHERE id = ?2",
+        "UPDATE messages SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
         params![now(), message_id],
     )
     .map_err(err)?;
@@ -891,6 +1135,21 @@ fn select_messages(
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(err)?);
+    }
+    // Enrich with attachments + reactions (v0.6.0), batch-fetched.
+    // Deleted messages expose neither.
+    let ids: Vec<i64> = out.iter()
+        .filter(|m| m["deleted"] != true)
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    let mut attachments = attachments_for_messages(conn, &ids)?;
+    let mut reactions = reactions_for_messages(conn, &ids)?;
+    for message in &mut out {
+        let id = message["id"].as_i64().unwrap_or(0);
+        message["attachments"] = attachments.remove(&id)
+            .unwrap_or_else(|| Value::Array(vec![]));
+        message["reactions"] = reactions.remove(&id)
+            .unwrap_or_else(|| Value::Array(vec![]));
     }
     Ok(out)
 }
@@ -989,7 +1248,7 @@ pub fn list_messages_page(
             changed = select_messages(
                 conn,
                 "AND m.id >= ?2 AND m.id <= ?3
-                 AND (m.edited_at >= ?4 OR m.deleted_at >= ?4)
+                 AND (m.edited_at >= ?4 OR m.deleted_at >= ?4 OR (m.updated_at >= ?4 AND m.updated_at > m.created_at))
                  ORDER BY m.id ASC LIMIT 200",
                 &[&channel_id, &from, &after, &since],
             )?;
@@ -1037,7 +1296,10 @@ pub fn search_messages(
              FROM messages m JOIN channels c ON c.id = m.channel_id
              WHERE c.project_id = ?1 AND m.deleted_at IS NULL
                AND (?2 IS NULL OR m.channel_id = ?2)
-               AND m.body LIKE ?3 ESCAPE '\\' COLLATE NOCASE
+               AND (m.body LIKE ?3 ESCAPE '\\' COLLATE NOCASE
+                    OR EXISTS (SELECT 1 FROM message_attachments a
+                               WHERE a.message_id = m.id
+                                 AND a.filename LIKE ?3 ESCAPE '\\' COLLATE NOCASE))
              ORDER BY m.id DESC LIMIT ?4",
         )
         .map_err(err)?;
@@ -1058,6 +1320,13 @@ pub fn search_messages(
         out.push(row.map_err(err)?);
     }
     out.reverse();
+    let ids: Vec<i64> = out.iter().filter_map(|m| m["id"].as_i64()).collect();
+    let mut attachments = attachments_for_messages(conn, &ids)?;
+    for message in &mut out {
+        let id = message["id"].as_i64().unwrap_or(0);
+        message["attachments"] = attachments.remove(&id)
+            .unwrap_or_else(|| Value::Array(vec![]));
+    }
     Ok(Value::Array(out))
 }
 
@@ -2624,5 +2893,61 @@ mod tests {
         // Limit is clamped so one request can never pull everything.
         let page = list_messages_page(&conn, general_id, None, None, None, 100000, None, None).unwrap();
         assert_eq!(page_ids(&page).len(), 200);
+    }
+
+    #[test]
+    fn attachments_and_reactions_round_trip() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+        let stored = crate::attachments::StoredAttachment {
+            filename: "shot.png".into(),
+            content_type: "image/png".into(),
+            size: 123,
+            sha256: "abc".into(),
+            stored_name: "abc.png".into(),
+        };
+        // Attachment-only message (empty body) is allowed.
+        let (message_id, _) = post_message_with_attachments(
+            &conn, general_id, "human", "You", "", None, &[stored],
+        ).unwrap();
+        let messages = list_messages(&conn, general_id, 0, 50).unwrap();
+        let message = messages.as_array().unwrap().iter()
+            .find(|m| m["id"] == message_id).unwrap();
+        assert_eq!(message["attachments"][0]["filename"], "shot.png");
+        assert_eq!(message["attachments"][0]["is_image"], true);
+        assert!(message["attachments"][0]["url"].as_str().unwrap()
+            .starts_with("/api/attachments/"));
+        let attachment_id = message["attachments"][0]["id"].as_i64().unwrap();
+        let record = get_attachment(&conn, attachment_id).unwrap().unwrap();
+        assert_eq!(record.project_id, project_id);
+        assert!(!record.deleted);
+
+        // Reactions toggle per reactor, grouped with counts.
+        let (reacted, reactions) = toggle_reaction(&conn, message_id, "human", "You", "👍").unwrap();
+        assert!(reacted);
+        assert_eq!(reactions[0]["count"], 1);
+        toggle_reaction(&conn, message_id, "agent", "Nova", "👍").unwrap();
+        let (reacted, reactions) = toggle_reaction(&conn, message_id, "human", "You", "👍").unwrap();
+        assert!(!reacted);
+        assert_eq!(reactions[0]["count"], 1);
+        assert_eq!(reactions[0]["reactors"][0]["name"], "Nova");
+        // Unknown emoji and deleted messages reject reactions.
+        assert!(toggle_reaction(&conn, message_id, "human", "You", "💩").is_err());
+        // Search finds the message by attachment filename.
+        let found = search_messages(&conn, project_id, "shot.png", None, 20).unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["attachments"][0]["filename"], "shot.png");
+        // Deleted message hides attachments + reactions, rejects new.
+        delete_message(&conn, message_id, "human", "You", true).unwrap();
+        let messages = list_messages(&conn, general_id, 0, 50).unwrap();
+        let message = messages.as_array().unwrap().iter()
+            .find(|m| m["id"] == message_id).unwrap();
+        assert_eq!(message["attachments"].as_array().unwrap().len(), 0);
+        assert_eq!(message["reactions"].as_array().unwrap().len(), 0);
+        assert!(toggle_reaction(&conn, message_id, "human", "You", "👍").is_err());
+        assert!(get_attachment(&conn, attachment_id).unwrap().unwrap().deleted);
     }
 }
