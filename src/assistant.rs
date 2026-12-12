@@ -677,25 +677,14 @@ mod tests {
                 let connect = String::from_utf8_lossy(&buffer[..read]).to_string();
                 let _ = tx.send(connect);
                 let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
-                // Now the tunnelled HTTP request arrives.
-                let mut request = String::new();
-                loop {
-                    let read = stream.read(&mut buffer).unwrap_or(0);
-                    if read == 0 {
-                        break;
-                    }
-                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
-                    if request.contains("\r\n\r\n") && request.contains("mock-model") {
-                        break;
-                    }
-                }
-                let body = r#"{"choices":[{"message":{"content":"via proxy"}}]}"#;
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
-                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
+                // The client now starts a TLS handshake inside the
+                // tunnel. Read its first bytes, then close: the
+                // handshake fails immediately instead of waiting out
+                // the full call timeout. The CONNECT line above is
+                // the proof the proxy path was taken.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.read(&mut buffer);
+                drop(stream);
             }
         });
         let proxy = ProxyConfig {
