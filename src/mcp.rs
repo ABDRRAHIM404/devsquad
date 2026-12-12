@@ -61,7 +61,7 @@ pub fn handle(
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "devsquad", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review."
+                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work."
                 }),
             ))
         }

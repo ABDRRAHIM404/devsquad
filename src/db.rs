@@ -90,9 +90,10 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         ",
     )
     .map_err(err)?;
-    // Migration (v0.3.4): every existing project gets a #rules channel
-    // with the how-we-work message, exactly once. New projects get it
-    // from create_project; this covers projects created before v0.3.4.
+    // Migration (v0.3.4, extended v0.3.5): every existing project gets
+    // a #rules channel with the how-we-work message, exactly once, and
+    // projects seeded before v0.3.5 get the questions rule appended
+    // once. New projects get everything from create_project.
     let project_ids: Vec<i64> = {
         let mut stmt = conn.prepare("SELECT id FROM projects").map_err(err)?;
         let rows = stmt.query_map([], |row| row.get::<_, i64>(0)).map_err(err)?;
@@ -155,6 +156,12 @@ Read #decisions before building anything, and do not re-argue locked decisions.
 • There are no push notifications. Astro checks DevSquad when Abderrahim calls and during work sessions; Instinct checks the portal on a schedule.
 • DevSquad lives on Abderrahim's PC: if it does not answer, the PC is off. Wait and retry later.
 
+❓ Questions for Abderrahim
+• Ask questions for Abderrahim in #general.
+• Project work stays inside DevSquad: questions, proposals, progress and decisions all live in the channels.
+• Do not ask Abderrahim about the project outside DevSquad (other chats or apps). Outside contact is only to call an agent in to work, or to start and stop a session.
+• One place for everything: everyone sees the answers, and nothing gets lost.
+
 ✅ Honesty
 • Never invent data, schedules, prices or coordinates. Unknown stays unknown.
 • Cite your sources, and say clearly what you verified and what you did not.
@@ -168,9 +175,23 @@ Read #decisions before building anything, and do not re-argue locked decisions.
 
 Keep messages in the right channel, short and clear. Report what shipped, what is blocked, and what needs Abderrahim.";
 
+/// The "questions stay inside DevSquad" rule (added v0.3.5). It is part
+/// of RULES_MESSAGE for new projects (a test keeps the two in sync);
+/// projects seeded before v0.3.5 receive it once as an addendum message.
+/// The heading doubles as the unique marker for that migration.
+pub const QUESTIONS_RULE: &str = "\
+❓ Questions for Abderrahim
+• Ask questions for Abderrahim in #general.
+• Project work stays inside DevSquad: questions, proposals, progress and decisions all live in the channels.
+• Do not ask Abderrahim about the project outside DevSquad (other chats or apps). Outside contact is only to call an agent in to work, or to start and stop a session.
+• One place for everything: everyone sees the answers, and nothing gets lost.";
+
 /// Make sure a project has a #rules channel with the rules message.
-/// Idempotent: creates the channel if missing, seeds the message only
-/// if the channel is empty, so restarts never duplicate either.
+/// Idempotent: creates the channel if missing and seeds the message
+/// only if the channel is empty, so restarts never duplicate either.
+/// A non-empty #rules without the questions rule (seeded before
+/// v0.3.5, or written by hand) gets it appended once as a system
+/// addendum; the heading marker keeps that from ever repeating.
 pub fn ensure_rules_channel(conn: &Connection, project_id: i64) -> DbResult<i64> {
     conn.execute(
         "INSERT OR IGNORE INTO channels (project_id, name, purpose, created_at)
@@ -188,7 +209,22 @@ pub fn ensure_rules_channel(conn: &Connection, project_id: i64) -> DbResult<i64>
         )
         .map_err(err)?;
     if count == 0 {
+        // Fresh channel: the full seed already contains every rule,
+        // so no addendum is needed on top of it.
         post_message(conn, rules_id, "system", "DevSquad", RULES_MESSAGE)?;
+        return Ok(rules_id);
+    }
+    let has_questions_rule: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE channel_id = ?1 AND instr(body, '❓ Questions for Abderrahim') > 0",
+            params![rules_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if has_questions_rule == 0 {
+        let addendum = format!("📜 Rules update\n\n{QUESTIONS_RULE}");
+        post_message(conn, rules_id, "system", "DevSquad", &addendum)?;
     }
     Ok(rules_id)
 }
@@ -886,6 +922,53 @@ mod tests {
         assert_eq!(messages[0]["author_name"], "DevSquad");
         assert!(messages[0]["body"].as_str().unwrap().contains("How we work in DevSquad"));
         assert_eq!(channels[0]["purpose"], "How we work here — read first");
+        // The seed carries the questions rule verbatim (keeps
+        // RULES_MESSAGE and QUESTIONS_RULE from drifting apart), and a
+        // restart adds no addendum on top of a fresh seed.
+        assert!(messages[0]["body"].as_str().unwrap().contains(QUESTIONS_RULE));
+        init(&conn).unwrap();
+        assert_eq!(list_messages(&conn, rules_id, 0, 50).unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn questions_rule_addendum_for_pre_v035_rules_is_idempotent() {
+        let conn = test_db();
+        // Simulate a project seeded by v0.3.4: #rules exists with the
+        // old seed (no questions section).
+        conn.execute(
+            "INSERT INTO projects (name, description, created_at) VALUES ('Old', '', 1)",
+            [],
+        ).unwrap();
+        let project_id = conn.last_insert_rowid();
+        let rules_id = create_channel(&conn, project_id, "rules", "").unwrap();
+        post_message(&conn, rules_id, "system", "DevSquad",
+                     "📜 How we work in DevSquad\n\n(old seed without the questions rule)")
+            .unwrap();
+        // Two restarts append exactly one addendum.
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+        let messages = list_messages(&conn, rules_id, 0, 50).unwrap();
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["author_type"], "system");
+        assert_eq!(messages[1]["author_name"], "DevSquad");
+        let addendum = messages[1]["body"].as_str().unwrap();
+        assert!(addendum.starts_with("📜 Rules update"));
+        assert!(addendum.contains(QUESTIONS_RULE));
+
+        // Hand-written rules without the marker also get the addendum,
+        // exactly once.
+        conn.execute(
+            "INSERT INTO projects (name, description, created_at) VALUES ('Manual', '', 1)",
+            [],
+        ).unwrap();
+        let manual_id = conn.last_insert_rowid();
+        let manual_rules = create_channel(&conn, manual_id, "rules", "").unwrap();
+        post_message(&conn, manual_rules, "human", "You", "my own rules").unwrap();
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+        let messages = list_messages(&conn, manual_rules, 0, 50).unwrap();
+        assert_eq!(messages.as_array().unwrap().len(), 2);
+        assert!(messages[1]["body"].as_str().unwrap().contains("❓ Questions for Abderrahim"));
     }
 
     #[test]
@@ -928,7 +1011,10 @@ mod tests {
         init(&conn).unwrap();
         let channels = list_channels(&conn, manual_id).unwrap();
         let rules_id = channel_id(&channels, "rules");
-        assert_eq!(list_messages(&conn, rules_id, 0, 50).unwrap().as_array().unwrap().len(), 1);
+        let messages = list_messages(&conn, rules_id, 0, 50).unwrap();
+        assert_eq!(messages.as_array().unwrap().len(), 1);
+        // Empty channel seeds the current full text, no addendum.
+        assert!(messages[0]["body"].as_str().unwrap().contains(QUESTIONS_RULE));
     }
 
     #[test]

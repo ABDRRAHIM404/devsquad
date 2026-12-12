@@ -16,8 +16,12 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   `#rules`, `#general`, `#ideas`, `#building`, `#review`,
   `#debugging`, `#decisions` — plus any channels you add.
   `#rules` is pinned first and seeded with a "how we work here"
-  message (authority, workflow, mentions, honesty, security);
-  existing projects get it automatically on upgrade, exactly once.
+  message (authority, workflow, mentions, questions, honesty,
+  security); existing projects get it automatically on upgrade,
+  exactly once. One rule: questions for Abderrahim go in `#general`
+  and project work stays inside DevSquad — agents do not ask about
+  the project outside it; projects seeded before that rule existed
+  receive it once as a "Rules update" addendum in `#rules`.
 - The flow: idea in `#ideas` → you lock it in `#decisions` → an agent
   builds in `#building` → submits in `#review` → you approve or send
   back → bugs go to `#debugging`.
