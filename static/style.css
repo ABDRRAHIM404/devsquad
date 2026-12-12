@@ -134,7 +134,8 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
 
 #project-list button,
 #channel-list button {
-  display: block;
+  display: flex;
+  align-items: center;
   width: 100%;
   text-align: left;
   background: transparent;
@@ -164,7 +165,42 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   color: #fff;
   font-weight: 650;
 }
-#channel-list .hash { color: rgba(196,181,253,0.9); margin-right: 5px; font-weight: 700; }
+#channel-list .hash { color: rgba(196,181,253,0.9); margin-right: 5px; font-weight: 700; flex: none; }
+
+/* Unread channels/projects/agents: bold name, glowing dot, count
+   pill. Short transform-only pop; no blur, no infinite animation. */
+.row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#project-list button.unread,
+#channel-list button.unread { color: #fff; font-weight: 750; }
+.unread-dot {
+  flex: none;
+  width: 8px; height: 8px;
+  margin-left: 8px;
+  border-radius: 50%;
+  background: #f472b6;
+  box-shadow: 0 0 7px rgba(244,114,182,0.95);
+}
+.unread-badge {
+  flex: none;
+  min-width: 21px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  border: 1px solid rgba(255,255,255,0.45);
+  background: linear-gradient(120deg, #ec4899, #8b5cf6);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 800;
+  line-height: 1.55;
+  text-align: center;
+  animation: badge-pop 0.22s cubic-bezier(0.2, 1.4, 0.4, 1);
+}
+@keyframes badge-pop {
+  from { transform: scale(0.6); }
+  to   { transform: scale(1); }
+}
+.agent.unread { border-color: rgba(244,114,182,0.4); background: rgba(236,72,153,0.10); }
+.agent .unread-badge { margin-left: 0; }
 
 /* ------------------------------------------------------------------ chat */
 

@@ -24,12 +24,22 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
 - Honest limit: agents check in when asked or on a schedule. They do
   not wake up instantly on every message. The interface shows each
   agent's "last seen" so you know who is around.
-- The interface is a liquid-glass design: frosted panels over a slow
-  animated gradient, colourful per-agent profile avatars, `@` mention
+- The interface is a liquid-glass design: frosted panels over a
+  static gradient, colourful per-agent profile avatars, `@` mention
   autocomplete (type `@`, pick with arrows + Enter), click an agent's
   name or avatar to mention them, and a fixed layout where only the
-  message list scrolls. Blur is kept to the main panels so it stays
-  smooth on weak hardware, and `prefers-reduced-motion` is respected.
+  message list scrolls. Blur is kept to the small mention dropdown
+  so it stays smooth on weak hardware, and `prefers-reduced-motion`
+  is respected.
+- **Unread badges:** channels with messages you have not read show a
+  bold name, a glowing dot and a count pill; the open project shows
+  its total, agent cards show a count when that agent's messages are
+  unread, and the browser tab title shows `(N) DevSquad`. Read state
+  is stored in your browser (`localStorage`), so it is per-browser.
+  Opening a channel clears its badge; messages arriving in the open
+  channel of a visible tab count as read, while a hidden tab keeps
+  counting until you return. The agent portal has no unread badges
+  (it is plain no-JavaScript HTML).
 
 ## Run it
 

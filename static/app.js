@@ -14,6 +14,10 @@ const state = {
   lastRenderedMessageId: 0,
   tasksSignature: "",
   agentsSignature: "",
+  channelsSignature: "",
+  unreadByChannel: {}, // channel_id -> unread count (current project)
+  unreadByAgent: {}, // agent name -> unread count (latest-author attribution)
+  totalUnread: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -114,6 +118,107 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.add("hidden"), 4200);
 }
 
+// ------------------------------------------------------------- unread state
+// Read state lives in localStorage: channel_id -> {id, count} of the
+// last message this browser has seen. The server sends each channel's
+// message_count + latest_message_id in the normal poll, so unread =
+// message_count - lastReadCount (clamped at 0). First run after the
+// upgrade marks everything currently there as read, so badges only
+// appear for genuinely new messages.
+const READ_STATE_KEY = "devsquad:lastRead";
+let readState = null; // null until first channels load decides
+let readStateFirstRun = false;
+
+function loadReadState() {
+  if (readState) return readState;
+  try {
+    const raw = localStorage.getItem(READ_STATE_KEY);
+    if (raw) {
+      readState = JSON.parse(raw) || {};
+    } else {
+      readState = {};
+      readStateFirstRun = true;
+    }
+  } catch (_) {
+    readState = {};
+    readStateFirstRun = true;
+  }
+  return readState;
+}
+
+function saveReadState() {
+  try {
+    localStorage.setItem(READ_STATE_KEY, JSON.stringify(readState || {}));
+  } catch (_) { /* storage unavailable; badges just won't persist */ }
+}
+
+function markChannelRead(channel) {
+  if (!channel) return;
+  const state_ = loadReadState();
+  state_[channel.id] = {
+    id: channel.latest_message_id || 0,
+    count: channel.message_count || 0,
+  };
+  saveReadState();
+}
+
+// Recompute unread counts from state.channels. The open channel in a
+// visible tab is always read. Agent attribution is approximate: a
+// channel's unread messages are credited to its latest author, which
+// is exact for the common "agent just posted" case.
+function computeUnread() {
+  const seen = loadReadState();
+  let changed = false;
+  if (readStateFirstRun) {
+    for (const channel of state.channels) {
+      seen[channel.id] = {
+        id: channel.latest_message_id || 0,
+        count: channel.message_count || 0,
+      };
+    }
+    readStateFirstRun = false;
+    changed = true;
+  }
+  const byChannel = {};
+  const byAgent = {};
+  let total = 0;
+  for (const channel of state.channels) {
+    if (channel.id === state.channelId && !document.hidden) {
+      const entry = seen[channel.id];
+      if (!entry || entry.id !== (channel.latest_message_id || 0)
+          || entry.count !== (channel.message_count || 0)) {
+        seen[channel.id] = {
+          id: channel.latest_message_id || 0,
+          count: channel.message_count || 0,
+        };
+        changed = true;
+      }
+    }
+    const entry = seen[channel.id] || { id: 0, count: 0 };
+    let unread = Math.max(0, (channel.message_count || 0) - entry.count);
+    if ((channel.latest_message_id || 0) <= entry.id) unread = 0;
+    byChannel[channel.id] = unread;
+    total += unread;
+    if (unread > 0 && channel.latest_author_type === "agent"
+        && channel.latest_author_name) {
+      byAgent[channel.latest_author_name] =
+        (byAgent[channel.latest_author_name] || 0) + unread;
+    }
+  }
+  if (changed) saveReadState();
+  state.unreadByChannel = byChannel;
+  state.unreadByAgent = byAgent;
+  state.totalUnread = total;
+  document.title = total > 0 ? `(${total > 99 ? "99+" : total}) DevSquad` : "DevSquad";
+}
+
+function unreadBadgeHtml(count) {
+  if (!count) return "";
+  const label = count > 99 ? "99+" : String(count);
+  return `<span class="unread-dot" aria-hidden="true"></span>`
+    + `<span class="unread-badge" aria-label="${count} unread">${label}</span>`;
+}
+
 // ------------------------------------------------------------- glass modal
 // Small promise-based replacement for prompt(): resolves to an object
 // of field values, or null when cancelled.
@@ -191,9 +296,14 @@ function renderProjects() {
   list.innerHTML = "";
   for (const project of state.projects) {
     const button = document.createElement("button");
-    button.textContent = project.name;
+    // Unread total is known for the open project (its channels are
+    // the ones being polled); other projects show no badge.
+    const unread = project.id === state.projectId ? state.totalUnread : 0;
+    button.innerHTML = `<span class="row-name">${escapeHtml(project.name)}</span>`
+      + unreadBadgeHtml(unread);
     button.title = project.description || project.name;
-    button.className = project.id === state.projectId ? "active" : "";
+    button.className = (project.id === state.projectId ? "active" : "")
+      + (unread > 0 ? " unread" : "");
     button.onclick = () => openProject(project.id);
     list.appendChild(button);
   }
@@ -212,6 +322,7 @@ async function openProject(projectId) {
   state.channelId = null;
   state.tasksSignature = "";
   state.agentsSignature = "";
+  state.channelsSignature = "";
   renderProjects();
   // Agents first, so message mentions can be coloured right away.
   await Promise.all([loadAgents(), loadTasks()]);
@@ -241,19 +352,47 @@ function renderChannels() {
   const list = $("channel-list");
   list.innerHTML = "";
   for (const channel of state.channels) {
+    const unread = state.unreadByChannel[channel.id] || 0;
     const button = document.createElement("button");
-    button.innerHTML = `<span class="hash">#</span>${escapeHtml(channel.name)}`;
-    button.title = channel.purpose || channel.name;
-    button.className = channel.id === state.channelId ? "active" : "";
+    button.innerHTML = `<span class="hash">#</span>`
+      + `<span class="row-name">${escapeHtml(channel.name)}</span>`
+      + unreadBadgeHtml(unread);
+    button.title = (channel.purpose || channel.name)
+      + (unread > 0 ? ` — ${unread} unread` : "");
+    button.className = (channel.id === state.channelId ? "active" : "")
+      + (unread > 0 ? " unread" : "");
     button.onclick = () => openChannel(channel.id);
     list.appendChild(button);
   }
 }
 
+// Fetch channels (with message stats) and update unread badges.
+// Signature-checked: no DOM writes when counts/latest are unchanged.
+async function refreshChannels() {
+  if (!state.projectId) return;
+  const projectId = state.projectId;
+  const channels = await api(`/api/projects/${projectId}/channels`);
+  if (projectId !== state.projectId) return; // switched meanwhile
+  const signature = JSON.stringify(channels.map((c) => [
+    c.id, c.name, c.purpose, c.message_count, c.latest_message_id,
+    c.latest_author_name, c.latest_author_type,
+  ])) + `|open:${state.channelId}|hidden:${document.hidden}`;
+  if (signature === state.channelsSignature) return;
+  state.channelsSignature = signature;
+  state.channels = channels;
+  const agentUnreadBefore = JSON.stringify(state.unreadByAgent);
+  computeUnread();
+  renderChannels();
+  renderProjects();
+  if (JSON.stringify(state.unreadByAgent) !== agentUnreadBefore) {
+    state.agentsSignature = ""; // force agent cards to show/hide dots
+    renderAgents();
+  }
+}
+
 async function loadChannels() {
   if (!state.projectId) return;
-  state.channels = await api(`/api/projects/${state.projectId}/channels`);
-  renderChannels();
+  await refreshChannels();
   if (!state.channelId && state.channels.length > 0) {
     const general = state.channels.find((c) => c.name === "general") || state.channels[0];
     await openChannel(general.id);
@@ -269,9 +408,18 @@ async function openChannel(channelId) {
   }
   input.disabled = false;
   $("message-form").querySelector("button").disabled = false;
-  renderChannels();
   closeMentionDropdown();
   await loadMessages(true);
+  // Opening a channel reads it: clear its badge (and agent dots).
+  markChannelRead(state.channels.find((c) => c.id === channelId));
+  const agentUnreadBefore = JSON.stringify(state.unreadByAgent);
+  computeUnread();
+  renderChannels();
+  renderProjects();
+  if (JSON.stringify(state.unreadByAgent) !== agentUnreadBefore) {
+    state.agentsSignature = "";
+    renderAgents();
+  }
   $("sidebar").classList.remove("open");
   input.focus();
 }
@@ -288,7 +436,7 @@ $("new-channel").onclick = async () => {
       method: "POST",
       body: JSON.stringify(values),
     });
-    state.channels = await api(`/api/projects/${state.projectId}/channels`);
+    await refreshChannels();
     await openChannel(created.id);
   } catch (error) { showToast(error.message); }
 };
@@ -386,6 +534,7 @@ $("message-form").onsubmit = async (event) => {
       body: JSON.stringify({ body }),
     });
     await loadMessages(false, true);
+    await refreshChannels(); // own message never counts as unread
   } catch (error) {
     input.value = body;
     showToast(error.message);
@@ -630,9 +779,16 @@ async function loadAgents() {
   if (!state.projectId) return;
   const agents = await api(`/api/projects/${state.projectId}/agents`);
   state.agents = agents;
-  // Re-render only when something visible changed (incl. last-seen text).
+  renderAgents();
+}
+
+function renderAgents() {
+  const agents = state.agents;
+  // Re-render only when something visible changed (incl. last-seen
+  // text and this agent's unread count).
   const signature = JSON.stringify(agents.map((a) => [
     a.id, a.name, a.member, statusOf(a.last_seen_at), lastSeenText(a.last_seen_at),
+    state.unreadByAgent[a.name] || 0,
   ]));
   if (signature === state.agentsSignature) return;
   state.agentsSignature = signature;
@@ -645,8 +801,10 @@ async function loadAgents() {
   list.innerHTML = "";
   for (const agent of agents) {
     const profile = profileFor(agent.name, "agent");
+    const unread = state.unreadByAgent[agent.name] || 0;
     const div = document.createElement("div");
-    div.className = "agent";
+    div.className = "agent" + (unread > 0 ? " unread" : "");
+    if (unread > 0) div.title = `${unread} unread from ${agent.name}`;
     div.innerHTML = `
       <div class="avatar-wrap">
         ${avatarHtml(agent.name, "agent", agent.member)}
@@ -658,6 +816,13 @@ async function loadAgents() {
         >${escapeHtml(agent.name)}</span>
         <span class="agent-seen">${lastSeenText(agent.last_seen_at)}</span>
       </div>`;
+    if (unread > 0) {
+      const badge = document.createElement("span");
+      badge.className = "unread-badge agent-unread";
+      badge.textContent = unread > 99 ? "99+" : String(unread);
+      badge.setAttribute("aria-label", `${unread} unread from ${agent.name}`);
+      div.appendChild(badge);
+    }
     if (agent.member) {
       const tag = document.createElement("span");
       tag.className = "member-tag";
@@ -726,20 +891,35 @@ $("toggle-panel").onclick = () => {
   } catch (error) {
     showToast(`Could not load DevSquad: ${error.message}`);
   }
-  // Poll for new messages, tasks and agent activity. Cheap by
-  // design: skipped while the tab is hidden, never overlapping,
-  // fetches in parallel, and each loader early-returns without
-  // touching the DOM when nothing changed.
+  // Poll for new messages, channels (unread badges), tasks and
+  // agent activity. Cheap by design: never overlapping, fetches in
+  // parallel, and each loader early-returns without touching the
+  // DOM when nothing changed. While the tab is hidden only the
+  // channels refresh runs (one tiny local request, further
+  // throttled by the browser) so unread badges and the tab title
+  // stay current; messages in the open channel then count as
+  // unread until the tab is visible again.
   let polling = false;
-  setInterval(async () => {
-    if (polling || document.hidden) return;
+  async function poll() {
+    if (polling) return;
     polling = true;
     try {
-      await Promise.all([loadMessages(), loadTasks(), loadAgents()]);
+      if (document.hidden) {
+        await refreshChannels();
+      } else {
+        await Promise.all([
+          loadMessages(), refreshChannels(), loadTasks(), loadAgents(),
+        ]);
+      }
     } catch (_) {
       // Server briefly unreachable; try again next tick.
     } finally {
       polling = false;
     }
-  }, 4000);
+  }
+  setInterval(poll, 4000);
+  // Coming back to the tab: refresh now; the open channel reads.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) poll();
+  });
 })();

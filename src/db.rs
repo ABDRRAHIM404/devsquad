@@ -195,10 +195,21 @@ pub fn create_channel(
 }
 
 pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
+    // Includes cheap per-channel message stats so the UI can compute
+    // unread badges from its local last-read state in the normal poll.
+    // Extra fields are harmless for MCP list_channels consumers.
     let mut stmt = conn
         .prepare(
-            "SELECT id, project_id, name, purpose FROM channels
-             WHERE project_id = ?1 ORDER BY id",
+            "SELECT c.id, c.project_id, c.name, c.purpose,
+                    (SELECT COUNT(*) FROM messages m WHERE m.channel_id = c.id),
+                    COALESCE((SELECT MAX(m.id) FROM messages m
+                              WHERE m.channel_id = c.id), 0),
+                    (SELECT m.author_name FROM messages m
+                     WHERE m.channel_id = c.id ORDER BY m.id DESC LIMIT 1),
+                    (SELECT m.author_type FROM messages m
+                     WHERE m.channel_id = c.id ORDER BY m.id DESC LIMIT 1)
+             FROM channels c
+             WHERE c.project_id = ?1 ORDER BY c.id",
         )
         .map_err(err)?;
     let rows = stmt
@@ -208,6 +219,10 @@ pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
                 "project_id": row.get::<_, i64>(1)?,
                 "name": row.get::<_, String>(2)?,
                 "purpose": row.get::<_, String>(3)?,
+                "message_count": row.get::<_, i64>(4)?,
+                "latest_message_id": row.get::<_, i64>(5)?,
+                "latest_author_name": row.get::<_, Option<String>>(6)?,
+                "latest_author_type": row.get::<_, Option<String>>(7)?,
             }))
         })
         .map_err(err)?;
@@ -807,6 +822,33 @@ mod tests {
         assert_eq!(review_messages.as_array().unwrap().len(), 1);
         set_task_status(&conn, task_id, "done").unwrap();
         assert_eq!(list_tasks(&conn, project_id).unwrap()[0]["status"], "done");
+    }
+
+    #[test]
+    fn channel_message_stats_for_unread_badges() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        // Empty channels: zero counts, no latest author.
+        assert_eq!(channels[0]["message_count"], 0);
+        assert_eq!(channels[0]["latest_message_id"], 0);
+        assert!(channels[0]["latest_author_name"].is_null());
+        assert!(channels[0]["latest_author_type"].is_null());
+
+        let general_id = channels[0]["id"].as_i64().unwrap();
+        let ideas_id = channels[1]["id"].as_i64().unwrap();
+        post_message(&conn, general_id, "human", "You", "hi").unwrap();
+        let latest = post_message(&conn, general_id, "agent", "Astro", "hello").unwrap();
+        post_message(&conn, ideas_id, "agent", "Instinct", "idea").unwrap();
+
+        let channels = list_channels(&conn, project_id).unwrap();
+        assert_eq!(channels[0]["message_count"], 2);
+        assert_eq!(channels[0]["latest_message_id"], latest);
+        assert_eq!(channels[0]["latest_author_name"], "Astro");
+        assert_eq!(channels[0]["latest_author_type"], "agent");
+        assert_eq!(channels[1]["message_count"], 1);
+        assert_eq!(channels[1]["latest_author_name"], "Instinct");
+        assert_eq!(channels[2]["message_count"], 0);
     }
 
     #[test]
