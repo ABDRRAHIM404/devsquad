@@ -1053,4 +1053,28 @@ mod tests {
         assert!(APP_JS.contains("around_id="));
         assert!(STYLE_CSS.contains(".load-older"));
     }
+
+    #[test]
+    fn reply_quote_cannot_overflow_bubble() {
+        // v0.5.7: long quoted text must clamp inside the bubble,
+        // never force the message column wide.
+        let quote = STYLE_CSS.split(".reply-quote {").nth(1).unwrap();
+        let quote = &quote[..quote.find('}').unwrap()];
+        for needle in ["box-sizing: border-box", "max-width: 100%",
+                       "min-width: 0", "overflow: hidden", "font-size: 12.5px"] {
+            assert!(quote.contains(needle), "reply-quote missing {needle}");
+        }
+        let snippet = STYLE_CSS.split(".reply-quote-snippet {").nth(1).unwrap();
+        let snippet = &snippet[..snippet.find('}').unwrap()];
+        for needle in ["-webkit-line-clamp: 2", "overflow-wrap: anywhere",
+                       "overflow: hidden"] {
+            assert!(snippet.contains(needle), "snippet missing {needle}");
+        }
+        assert!(!snippet.contains("white-space: nowrap"),
+            "nowrap snippet was the overflow bug");
+        // Normal messages wrap long unbroken words/URLs too.
+        assert!(STYLE_CSS.contains("overflow-wrap: anywhere"));
+        // Author-coloured quote accent.
+        assert!(APP_JS.contains("border-left-color:"));
+    }
 }

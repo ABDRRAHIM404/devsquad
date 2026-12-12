@@ -361,6 +361,10 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
 .message .time { color: rgba(226,232,255,0.5); font-size: 11.5px; white-space: nowrap; }
 
 .bubble {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
   padding: 10px 15px;
   border-radius: 20px;
   border-bottom-left-radius: 7px;
@@ -1051,27 +1055,44 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   0%, 40% { border-color: rgba(251,191,36,0.9); box-shadow: 0 0 0 3px rgba(245,158,11,0.35); }
   100% { }
 }
+/* Compact quote inset (v0.5.7): smaller than the reply body,
+   clamped to 2 lines, never wider than the bubble. min-width: 0 +
+   overflow-wrap anywhere stop long unbroken text/URLs forcing
+   the bubble (and column) wide. */
 .reply-quote {
   display: block;
+  box-sizing: border-box;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   text-align: left;
-  margin-bottom: 7px;
-  padding: 6px 10px;
+  margin-bottom: 6px;
+  padding: 5px 8px;
   border: none;
   border-left: 3px solid rgba(167,139,250,0.85);
-  border-radius: 10px;
+  border-radius: 8px;
   background: rgba(10,12,30,0.38);
-  color: rgba(235,238,255,0.85);
+  color: rgba(235,238,255,0.78);
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.35;
   cursor: pointer;
 }
 .reply-quote:hover { background: rgba(10,12,30,0.55); }
-.reply-quote-author { font-weight: 750; display: block; font-size: 12.5px; }
+.reply-quote-author {
+  font-weight: 750; display: block; font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .reply-quote-snippet {
-  display: block;
-  white-space: nowrap;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  white-space: normal;
   overflow: hidden;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   text-overflow: ellipsis;
   opacity: 0.85;
 }

@@ -739,6 +739,7 @@ function messageNode(message, animate) {
   div.dataset.messageId = message.id;
   const quote = message.reply
     ? `<button type="button" class="reply-quote" data-quote-target="${message.reply.id}"
+         style="border-left-color:${profileFor(message.reply.author_name, message.reply.author_type).text}"
          title="Jump to the original message">
          <span class="reply-quote-author" style="color:${profileFor(message.reply.author_name, message.reply.author_type).text}">${escapeHtml(message.reply.author_name || "")}</span>
          <span class="reply-quote-snippet">${escapeHtml(message.reply.snippet || "")}</span>
