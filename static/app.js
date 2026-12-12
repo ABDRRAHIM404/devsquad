@@ -1,16 +1,61 @@
-// DevSquad interface logic.
-// State: which project and channel are open. The page refreshes the
-// open channel, tasks and agents every few seconds (simple polling).
+// DevSquad interface logic (liquid glass UI).
+// State: which project and channel are open. The page polls the open
+// channel, tasks and agents every few seconds. Polling only appends
+// new messages and only re-renders lists when they actually changed,
+// so it never resets scroll, composer text, focus or selection.
 
 const state = {
   projects: [],
   channels: [],
+  agents: [],
   projectId: null,
   channelId: null,
-  lastMessageId: 0,
+  renderedChannelId: null,
+  lastRenderedMessageId: 0,
+  tasksSignature: "",
+  agentsSignature: "",
 };
 
 const $ = (id) => document.getElementById(id);
+const input = $("message-input");
+const messagesBox = $("messages");
+
+// ------------------------------------------------------------- colour profiles
+// Every name hashes to one of these gradients, so an agent keeps the
+// same cute profile colour in chat, the sidebar and the @mention list.
+const PALETTE = [
+  { gradient: "linear-gradient(135deg,#a78bfa,#6d28d9)", text: "#c4b5fd" },
+  { gradient: "linear-gradient(135deg,#38bdf8,#2563eb)", text: "#7dd3fc" },
+  { gradient: "linear-gradient(135deg,#34d399,#059669)", text: "#6ee7b7" },
+  { gradient: "linear-gradient(135deg,#fbbf24,#f97316)", text: "#fcd34d" },
+  { gradient: "linear-gradient(135deg,#f472b6,#db2777)", text: "#f9a8d4" },
+  { gradient: "linear-gradient(135deg,#2dd4bf,#0d9488)", text: "#5eead4" },
+  { gradient: "linear-gradient(135deg,#fb7185,#e11d48)", text: "#fda4af" },
+  { gradient: "linear-gradient(135deg,#818cf8,#4f46e5)", text: "#a5b4fc" },
+  { gradient: "linear-gradient(135deg,#a3e635,#65a30d)", text: "#bef264" },
+  { gradient: "linear-gradient(135deg,#e879f9,#a21caf)", text: "#f0abfc" },
+];
+const HUMAN_PROFILE = { gradient: "linear-gradient(135deg,#fde68a,#f59e0b 55%,#ea580c)", text: "#fcd34d" };
+const SYSTEM_PROFILE = { gradient: "linear-gradient(135deg,#94a3b8,#475569)", text: "#cbd5e1" };
+
+function profileFor(name, authorType) {
+  if (authorType === "human") return HUMAN_PROFILE;
+  if (authorType === "system") return SYSTEM_PROFILE;
+  let hash = 0;
+  for (const ch of String(name)) hash = (hash * 31 + ch.codePointAt(0)) >>> 0;
+  return PALETTE[hash % PALETTE.length];
+}
+
+function avatarHtml(name, authorType, clickable) {
+  const profile = profileFor(name, authorType);
+  const initial = escapeHtml([...String(name).trim()][0]?.toUpperCase() || "?");
+  const attrs = clickable
+    ? ` class="avatar clickable" data-mention="${escapeAttr(name)}" title="Mention @${escapeAttr(name)}"`
+    : ` class="avatar"`;
+  return `<div${attrs} style="background:${profile.gradient}">${initial}</div>`;
+}
+
+// ------------------------------------------------------------------ helpers
 
 async function api(path, options = {}) {
   const response = await fetch(path, {
@@ -18,16 +63,22 @@ async function api(path, options = {}) {
     ...options,
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data.error || `request failed: ${response.status}`);
-  }
+  if (!response.ok) throw new Error(data.error || `request failed: ${response.status}`);
   return data;
 }
 
 function escapeHtml(text) {
   const div = document.createElement("div");
-  div.textContent = text;
+  div.textContent = text ?? "";
   return div.innerHTML;
+}
+function escapeAttr(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function formatTime(epochSeconds) {
@@ -46,15 +97,85 @@ function lastSeenText(epochSeconds) {
   return `last seen ${Math.floor(hours / 24)} d ago`;
 }
 
+function statusOf(epochSeconds) {
+  if (!epochSeconds) return "offline";
+  const age = Date.now() / 1000 - epochSeconds;
+  if (age < 120) return "online";
+  if (age < 3600) return "away";
+  return "offline";
+}
+
+let toastTimer = null;
+function showToast(message) {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.classList.add("hidden"), 4200);
+}
+
+// ------------------------------------------------------------- glass modal
+// Small promise-based replacement for prompt(): resolves to an object
+// of field values, or null when cancelled.
+let modalResolve = null;
+
+function askForm(title, fields, submitLabel = "Create") {
+  return new Promise((resolve) => {
+    modalResolve = resolve;
+    $("modal-title").textContent = title;
+    $("modal-submit").textContent = submitLabel;
+    const box = $("modal-fields");
+    box.innerHTML = "";
+    for (const field of fields) {
+      const wrap = document.createElement("div");
+      wrap.className = "modal-field";
+      const label = document.createElement("label");
+      label.textContent = field.label;
+      label.htmlFor = `modal-${field.name}`;
+      const control = document.createElement(field.textarea ? "textarea" : "input");
+      control.id = `modal-${field.name}`;
+      control.name = field.name;
+      control.placeholder = field.placeholder || "";
+      control.required = !!field.required;
+      if (field.textarea) control.rows = 3;
+      wrap.append(label, control);
+      box.appendChild(wrap);
+    }
+    $("modal").classList.remove("hidden");
+    box.querySelector("input, textarea")?.focus();
+  });
+}
+
+function closeModal(value) {
+  $("modal").classList.add("hidden");
+  if (modalResolve) modalResolve(value);
+  modalResolve = null;
+}
+$("modal-form").onsubmit = (event) => {
+  event.preventDefault();
+  const values = {};
+  for (const control of $("modal-fields").querySelectorAll("input, textarea")) {
+    values[control.name] = control.value.trim();
+  }
+  closeModal(values);
+};
+$("modal-cancel").onclick = () => closeModal(null);
+$("modal").addEventListener("mousedown", (event) => {
+  if (event.target === $("modal")) closeModal(null);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("modal").classList.contains("hidden")) closeModal(null);
+});
+
 // ------------------------------------------------------------------ projects
 
-async function loadProjects() {
-  state.projects = await api("/api/projects");
+function renderProjects() {
   const list = $("project-list");
   list.innerHTML = "";
   for (const project of state.projects) {
     const button = document.createElement("button");
     button.textContent = project.name;
+    button.title = project.description || project.name;
     button.className = project.id === state.projectId ? "active" : "";
     button.onclick = () => openProject(project.id);
     list.appendChild(button);
@@ -64,40 +185,58 @@ async function loadProjects() {
   }
 }
 
+async function loadProjects() {
+  state.projects = await api("/api/projects");
+  renderProjects();
+}
+
 async function openProject(projectId) {
   state.projectId = projectId;
   state.channelId = null;
-  await loadProjects();
+  state.tasksSignature = "";
+  state.agentsSignature = "";
+  renderProjects();
+  // Agents first, so message mentions can be coloured right away.
+  await Promise.all([loadAgents(), loadTasks()]);
   await loadChannels();
-  await Promise.all([loadTasks(), loadAgents()]);
+  $("sidebar").classList.remove("open");
 }
 
 $("new-project").onclick = async () => {
-  const name = prompt("Project name:");
-  if (!name) return;
-  const description = prompt("Short description (optional):") || "";
-  const created = await api("/api/projects", {
-    method: "POST",
-    body: JSON.stringify({ name, description }),
-  });
-  await openProject(created.id);
+  const values = await askForm("New project", [
+    { name: "name", label: "Project name", required: true, placeholder: "movocco" },
+    { name: "description", label: "Short description (optional)", textarea: true },
+  ]);
+  if (!values?.name) return;
+  try {
+    const created = await api("/api/projects", {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
+    await loadProjects();
+    await openProject(created.id);
+  } catch (error) { showToast(error.message); }
 };
 
 // ------------------------------------------------------------------ channels
 
-async function loadChannels() {
-  if (!state.projectId) return;
-  state.channels = await api(`/api/projects/${state.projectId}/channels`);
+function renderChannels() {
   const list = $("channel-list");
   list.innerHTML = "";
   for (const channel of state.channels) {
     const button = document.createElement("button");
     button.innerHTML = `<span class="hash">#</span>${escapeHtml(channel.name)}`;
+    button.title = channel.purpose || channel.name;
     button.className = channel.id === state.channelId ? "active" : "";
     button.onclick = () => openChannel(channel.id);
     list.appendChild(button);
   }
-  // Open #general by default when entering a project.
+}
+
+async function loadChannels() {
+  if (!state.projectId) return;
+  state.channels = await api(`/api/projects/${state.projectId}/channels`);
+  renderChannels();
   if (!state.channelId && state.channels.length > 0) {
     const general = state.channels.find((c) => c.name === "general") || state.channels[0];
     await openChannel(general.id);
@@ -106,79 +245,263 @@ async function loadChannels() {
 
 async function openChannel(channelId) {
   state.channelId = channelId;
-  state.lastMessageId = 0;
   const channel = state.channels.find((c) => c.id === channelId);
   if (channel) {
     $("chat-title").textContent = `#${channel.name}`;
     $("chat-purpose").textContent = channel.purpose || "";
   }
-  $("message-input").disabled = false;
+  input.disabled = false;
   $("message-form").querySelector("button").disabled = false;
-  await loadChannels();
+  renderChannels();
+  closeMentionDropdown();
   await loadMessages(true);
+  $("sidebar").classList.remove("open");
+  input.focus();
 }
 
 $("new-channel").onclick = async () => {
-  if (!state.projectId) return alert("Create or pick a project first.");
-  const name = prompt("Channel name (one word, like the others):");
-  if (!name) return;
-  const purpose = prompt("What is this channel for? (optional)") || "";
+  if (!state.projectId) return showToast("Create or pick a project first.");
+  const values = await askForm("New channel", [
+    { name: "name", label: "Channel name (one word)", required: true, placeholder: "announcements" },
+    { name: "purpose", label: "What is this channel for? (optional)" },
+  ]);
+  if (!values?.name) return;
   try {
     const created = await api(`/api/projects/${state.projectId}/channels`, {
       method: "POST",
-      body: JSON.stringify({ name, purpose }),
+      body: JSON.stringify(values),
     });
-    state.channelId = null;
-    await loadChannels();
+    state.channels = await api(`/api/projects/${state.projectId}/channels`);
     await openChannel(created.id);
-  } catch (error) {
-    alert(error.message);
-  }
+  } catch (error) { showToast(error.message); }
 };
 
 // ------------------------------------------------------------------ messages
 
-async function loadMessages(scrollToBottom = false) {
-  if (!state.channelId) return;
-  const messages = await api(`/api/channels/${state.channelId}/messages`);
-  const box = $("messages");
-  const newestId = messages.length ? messages[messages.length - 1].id : 0;
-  if (newestId === state.lastMessageId && !scrollToBottom) return;
-  state.lastMessageId = newestId;
-
-  if (messages.length === 0) {
-    box.innerHTML = '<div class="empty-note">No messages yet. Say hello to your squad.</div>';
-    return;
+// Escape first, then wrap known @Agent mentions in coloured chips.
+function renderBody(body) {
+  let html = escapeHtml(body);
+  const names = state.agents.map((a) => a.name).sort((a, b) => b.length - a.length);
+  for (const name of names) {
+    const profile = profileFor(name, "agent");
+    const pattern = new RegExp(`(^|[\\s(])@(${escapeRegExp(escapeHtml(name))})(?=$|[\\s.,!?;:)\\]])`, "g");
+    html = html.replace(pattern, (match, before, matched) =>
+      `${before}<span class="mention-chip" style="background:${profile.gradient}">@${matched}</span>`);
   }
-  box.innerHTML = messages.map((message) => `
-    <div class="message">
+  return html;
+}
+
+function messageNode(message, animate) {
+  const mine = message.author_type === "human";
+  const clickable = message.author_type === "agent";
+  const profile = profileFor(message.author_name, message.author_type);
+  const div = document.createElement("div");
+  div.className = "message" + (mine ? " mine" : "") + (animate ? " enter" : "");
+  div.innerHTML = `
+    ${avatarHtml(message.author_name, message.author_type, clickable)}
+    <div class="bubble-wrap">
       <div class="meta">
-        <span class="author ${escapeHtml(message.author_type)}">${escapeHtml(message.author_name)}</span>
+        <span class="author${clickable ? " clickable" : ""}" style="color:${profile.text}"
+          ${clickable ? `data-mention="${escapeAttr(message.author_name)}" title="Mention @${escapeAttr(message.author_name)}"` : ""}
+        >${escapeHtml(message.author_name)}</span>
         <span class="time">${formatTime(message.created_at)}</span>
       </div>
-      <div class="body">${escapeHtml(message.body)}</div>
-    </div>`).join("");
-  box.scrollTop = box.scrollHeight;
+      <div class="bubble">${renderBody(message.body)}</div>
+    </div>`;
+  return div;
+}
+
+function nearBottom() {
+  return messagesBox.scrollHeight - messagesBox.scrollTop - messagesBox.clientHeight < 140;
+}
+function scrollToBottom(smooth) {
+  messagesBox.scrollTo({ top: messagesBox.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  $("new-messages-pill").classList.add("hidden");
+}
+messagesBox.addEventListener("scroll", () => {
+  if (nearBottom()) $("new-messages-pill").classList.add("hidden");
+});
+$("new-messages-pill").onclick = () => scrollToBottom(true);
+
+async function loadMessages(force = false, ownSend = false) {
+  if (!state.channelId) return;
+  const channelId = state.channelId;
+  const messages = await api(`/api/channels/${channelId}/messages`);
+  if (channelId !== state.channelId) return; // user switched meanwhile
+
+  const fullRender = force || state.renderedChannelId !== channelId;
+  if (fullRender) {
+    messagesBox.innerHTML = "";
+    if (messages.length === 0) {
+      messagesBox.innerHTML = '<div class="empty-note">No messages yet. Say hello to your squad.</div>';
+    } else {
+      for (const message of messages) messagesBox.appendChild(messageNode(message, false));
+    }
+    state.renderedChannelId = channelId;
+    state.lastRenderedMessageId = messages.length ? messages[messages.length - 1].id : 0;
+    scrollToBottom(false);
+    return;
+  }
+
+  const fresh = messages.filter((m) => m.id > state.lastRenderedMessageId);
+  if (fresh.length === 0) return;
+  const wasNearBottom = nearBottom();
+  messagesBox.querySelector(".empty-note")?.remove();
+  for (const message of fresh) messagesBox.appendChild(messageNode(message, true));
+  state.lastRenderedMessageId = fresh[fresh.length - 1].id;
+  if (wasNearBottom || ownSend) {
+    scrollToBottom(true);
+  } else {
+    $("new-messages-pill").classList.remove("hidden");
+  }
 }
 
 $("message-form").onsubmit = async (event) => {
   event.preventDefault();
-  const input = $("message-input");
+  if (mention.open) return; // Enter picks the mention instead
   const body = input.value.trim();
   if (!body || !state.channelId) return;
   input.value = "";
-  await api(`/api/channels/${state.channelId}/messages`, {
-    method: "POST",
-    body: JSON.stringify({ body }),
-  });
-  await loadMessages(true);
+  closeMentionDropdown();
+  try {
+    await api(`/api/channels/${state.channelId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ body }),
+    });
+    await loadMessages(false, true);
+  } catch (error) {
+    input.value = body;
+    showToast(error.message);
+  }
+  input.focus();
 };
+
+// ------------------------------------------------------------- @mentions
+
+const mention = { open: false, items: [], active: 0, start: 0, end: 0 };
+
+function memberAgents() {
+  return state.agents.filter((a) => a.member);
+}
+
+function closeMentionDropdown() {
+  mention.open = false;
+  mention.items = [];
+  $("mention-dropdown").classList.add("hidden");
+}
+
+function renderMentionDropdown() {
+  const dropdown = $("mention-dropdown");
+  dropdown.innerHTML = "";
+  mention.items.forEach((agent, index) => {
+    const profile = profileFor(agent.name, "agent");
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "mention-item" + (index === mention.active ? " active" : "");
+    item.setAttribute("role", "option");
+    item.innerHTML = `
+      ${avatarHtml(agent.name, "agent", false)}
+      <span>
+        <span class="mention-name" style="color:${profile.text}">@${escapeHtml(agent.name)}</span>
+        <span class="mention-seen">${statusOf(agent.last_seen_at)} · ${lastSeenText(agent.last_seen_at)}</span>
+      </span>`;
+    // mousedown (not click) + preventDefault keeps composer focus/caret.
+    item.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      pickMention(agent);
+    });
+    item.addEventListener("mouseenter", () => {
+      mention.active = index;
+      renderMentionDropdown();
+    });
+    dropdown.appendChild(item);
+  });
+  dropdown.classList.remove("hidden");
+  dropdown.children[mention.active]?.scrollIntoView({ block: "nearest" });
+}
+
+function updateMentionDropdown() {
+  const caret = input.selectionStart ?? input.value.length;
+  const before = input.value.slice(0, caret);
+  const at = before.lastIndexOf("@");
+  if (at === -1 || (at > 0 && !/\s/.test(before[at - 1]))) return closeMentionDropdown();
+  const query = before.slice(at + 1);
+  if (query.includes("@") || /^\s/.test(query) || /\s{2,}/.test(query)) return closeMentionDropdown();
+  // "@Astro " (finished mention + space) closes; "@John " stays open
+  // only while a longer name like "John Smith" can still match.
+  if (/\s$/.test(query)) {
+    const longer = memberAgents().some((a) =>
+      a.name.length > query.length && a.name.toLowerCase().startsWith(query.toLowerCase()));
+    if (!longer) return closeMentionDropdown();
+  }
+  const q = query.trim().toLowerCase();
+  const items = memberAgents().filter((a) => a.name.toLowerCase().includes(q));
+  if (items.length === 0) return closeMentionDropdown();
+  mention.open = true;
+  mention.items = items;
+  mention.active = Math.min(mention.active, items.length - 1);
+  mention.start = at;
+  mention.end = caret;
+  renderMentionDropdown();
+}
+
+function pickMention(agent) {
+  const insert = `@${agent.name} `;
+  input.value = input.value.slice(0, mention.start) + insert + input.value.slice(mention.end);
+  const caret = mention.start + insert.length;
+  closeMentionDropdown();
+  input.focus();
+  input.setSelectionRange(caret, caret);
+}
+
+// Clicking an agent name/avatar anywhere inserts "@Name " in the composer.
+function insertMentionAtCaret(name) {
+  if (input.disabled) return;
+  const focused = document.activeElement === input;
+  const start = focused ? (input.selectionStart ?? input.value.length) : input.value.length;
+  const end = focused ? (input.selectionEnd ?? start) : start;
+  const needsSpace = start > 0 && !/\s/.test(input.value[start - 1]);
+  const insert = `${needsSpace ? " " : ""}@${name} `;
+  input.value = input.value.slice(0, start) + insert + input.value.slice(end);
+  closeMentionDropdown();
+  input.focus();
+  const caret = start + insert.length;
+  input.setSelectionRange(caret, caret);
+}
+
+document.addEventListener("click", (event) => {
+  const target = event.target.closest("[data-mention]");
+  if (target) insertMentionAtCaret(target.dataset.mention);
+});
+
+input.addEventListener("input", () => { mention.active = 0; updateMentionDropdown(); });
+input.addEventListener("click", updateMentionDropdown);
+input.addEventListener("blur", () => setTimeout(closeMentionDropdown, 120));
+input.addEventListener("keydown", (event) => {
+  if (!mention.open) return;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    mention.active = (mention.active + step + mention.items.length) % mention.items.length;
+    renderMentionDropdown();
+  } else if (event.key === "Enter" || event.key === "Tab") {
+    event.preventDefault();
+    pickMention(mention.items[mention.active]);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeMentionDropdown();
+  }
+});
 
 // --------------------------------------------------------------------- tasks
 
 async function loadTasks() {
   if (!state.projectId) return;
   const tasks = await api(`/api/projects/${state.projectId}/tasks`);
+  const signature = JSON.stringify(tasks);
+  if (signature === state.tasksSignature) return;
+  state.tasksSignature = signature;
+
   const list = $("task-list");
   if (tasks.length === 0) {
     list.innerHTML = '<div class="empty-note">No tasks yet.</div>';
@@ -193,9 +516,7 @@ async function loadTasks() {
         <span class="status status-${escapeHtml(task.status)}">${escapeHtml(task.status)}</span>
       </div>
       <div class="task-meta">${task.assignee ? "Working: " + escapeHtml(task.assignee) : "Unassigned"}</div>`;
-    if (task.description) {
-      html += `<div class="task-meta">${escapeHtml(task.description)}</div>`;
-    }
+    if (task.description) html += `<div class="task-meta">${escapeHtml(task.description)}</div>`;
     if (task.status === "review" && task.submission) {
       html += `<div class="submission">${escapeHtml(task.submission)}</div>`;
     }
@@ -219,23 +540,29 @@ async function loadTasks() {
 }
 
 async function setTaskStatus(taskId, status) {
-  await api(`/api/tasks/${taskId}/status`, {
-    method: "POST",
-    body: JSON.stringify({ status }),
-  });
-  await loadTasks();
+  try {
+    await api(`/api/tasks/${taskId}/status`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    });
+    await loadTasks();
+  } catch (error) { showToast(error.message); }
 }
 
 $("new-task").onclick = async () => {
-  if (!state.projectId) return alert("Create or pick a project first.");
-  const title = prompt("Task title:");
-  if (!title) return;
-  const description = prompt("Description (optional):") || "";
-  await api(`/api/projects/${state.projectId}/tasks`, {
-    method: "POST",
-    body: JSON.stringify({ title, description }),
-  });
-  await loadTasks();
+  if (!state.projectId) return showToast("Create or pick a project first.");
+  const values = await askForm("New task", [
+    { name: "title", label: "Task title", required: true },
+    { name: "description", label: "Description (optional)", textarea: true },
+  ]);
+  if (!values?.title) return;
+  try {
+    await api(`/api/projects/${state.projectId}/tasks`, {
+      method: "POST",
+      body: JSON.stringify(values),
+    });
+    await loadTasks();
+  } catch (error) { showToast(error.message); }
 };
 
 // -------------------------------------------------------------------- agents
@@ -243,6 +570,14 @@ $("new-task").onclick = async () => {
 async function loadAgents() {
   if (!state.projectId) return;
   const agents = await api(`/api/projects/${state.projectId}/agents`);
+  state.agents = agents;
+  // Re-render only when something visible changed (incl. last-seen text).
+  const signature = JSON.stringify(agents.map((a) => [
+    a.id, a.name, a.member, statusOf(a.last_seen_at), lastSeenText(a.last_seen_at),
+  ]));
+  if (signature === state.agentsSignature) return;
+  state.agentsSignature = signature;
+
   const list = $("agent-list");
   if (agents.length === 0) {
     list.innerHTML = '<div class="empty-note">No agents yet.<br>Click + to add one.</div>';
@@ -250,11 +585,18 @@ async function loadAgents() {
   }
   list.innerHTML = "";
   for (const agent of agents) {
+    const profile = profileFor(agent.name, "agent");
     const div = document.createElement("div");
     div.className = "agent";
     div.innerHTML = `
-      <div>
-        <span class="agent-name">${escapeHtml(agent.name)}</span>
+      <div class="avatar-wrap">
+        ${avatarHtml(agent.name, "agent", agent.member)}
+        <span class="status-dot ${statusOf(agent.last_seen_at)}"></span>
+      </div>
+      <div class="agent-info">
+        <span class="agent-name" style="color:${profile.text}"
+          ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
+        >${escapeHtml(agent.name)}</span>
         <span class="agent-seen">${lastSeenText(agent.last_seen_at)}</span>
       </div>`;
     if (agent.member) {
@@ -264,13 +606,16 @@ async function loadAgents() {
       div.appendChild(tag);
     } else {
       const add = document.createElement("button");
+      add.className = "add-btn";
       add.textContent = "Add";
       add.onclick = async () => {
-        await api(`/api/projects/${state.projectId}/agents`, {
-          method: "POST",
-          body: JSON.stringify({ agent_id: agent.id }),
-        });
-        await loadAgents();
+        try {
+          await api(`/api/projects/${state.projectId}/agents`, {
+            method: "POST",
+            body: JSON.stringify({ agent_id: agent.id }),
+          });
+          await loadAgents();
+        } catch (error) { showToast(error.message); }
       };
       div.appendChild(add);
     }
@@ -279,20 +624,20 @@ async function loadAgents() {
 }
 
 $("new-agent").onclick = async () => {
-  if (!state.projectId) return alert("Create or pick a project first.");
-  const name = prompt("Agent name (for example: Astro):");
-  if (!name) return;
+  if (!state.projectId) return showToast("Create or pick a project first.");
+  const values = await askForm("New agent", [
+    { name: "name", label: "Agent name", required: true, placeholder: "Astro" },
+  ]);
+  if (!values?.name) return;
   try {
     const created = await api("/api/agents", {
       method: "POST",
-      body: JSON.stringify({ name, project_id: state.projectId }),
+      body: JSON.stringify({ name: values.name, project_id: state.projectId }),
     });
     $("token-value").textContent = created.token;
     $("token-dialog").classList.remove("hidden");
     await loadAgents();
-  } catch (error) {
-    alert(error.message);
-  }
+  } catch (error) { showToast(error.message); }
 };
 
 $("token-copy").onclick = async () => {
@@ -302,12 +647,25 @@ $("token-copy").onclick = async () => {
 };
 $("token-close").onclick = () => $("token-dialog").classList.add("hidden");
 
+// ------------------------------------------------------------- drawers (small screens)
+
+$("toggle-sidebar").onclick = () => {
+  $("sidebar").classList.toggle("open");
+  $("panel").classList.remove("open");
+};
+$("toggle-panel").onclick = () => {
+  $("panel").classList.toggle("open");
+  $("sidebar").classList.remove("open");
+};
+
 // ---------------------------------------------------------------------- start
 
 (async () => {
-  await loadProjects();
-  if (state.projects.length > 0) {
-    await openProject(state.projects[0].id);
+  try {
+    await loadProjects();
+    if (state.projects.length > 0) await openProject(state.projects[0].id);
+  } catch (error) {
+    showToast(`Could not load DevSquad: ${error.message}`);
   }
   // Poll for new messages, tasks and agent activity.
   setInterval(async () => {

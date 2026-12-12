@@ -34,9 +34,11 @@ else
   exit 1
 fi
 
-# 3. Expose ONLY the portal port publicly (funnel = public HTTPS)
-echo "Exposing the portal with tailscale funnel..."
-if sudo tailscale funnel --bg "$PORT"; then
+# 3. Expose ONLY the portal port publicly (funnel = public HTTPS).
+# Use public port 8443 so the private tailscale serve on 443
+# (admin UI + MCP for tailnet agents) is left untouched.
+echo "Exposing the portal with tailscale funnel on public port 8443..."
+if sudo tailscale funnel --bg --https=8443 "$PORT"; then
   echo
   echo "Public portal address:"
   tailscale funnel status || true
@@ -60,4 +62,4 @@ echo "   channels and claim/submit tasks. It cannot approve work or"
 echo "   create agents. Your admin UI stays private."
 echo
 echo "To turn the public entrance off again:"
-echo "  sudo tailscale funnel --https=443 off"
+echo "  sudo tailscale funnel --https=8443 off"

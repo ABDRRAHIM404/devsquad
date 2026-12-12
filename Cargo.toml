@@ -1,6 +1,6 @@
 [package]
 name = "devsquad"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "DevSquad — local app where you and your AI agents work on projects together"
 license = "MIT"

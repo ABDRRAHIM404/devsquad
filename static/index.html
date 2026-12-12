@@ -7,57 +7,87 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<!-- Animated colour blobs behind the glass panels -->
+<div class="blob blob-a" aria-hidden="true"></div>
+<div class="blob blob-b" aria-hidden="true"></div>
+<div class="blob blob-c" aria-hidden="true"></div>
+
 <div id="app">
   <!-- Left: projects and channels -->
-  <aside id="sidebar">
-    <div class="brand">DevSquad</div>
+  <aside id="sidebar" class="glass">
+    <div class="brand"><span class="brand-orb" aria-hidden="true"></span>DevSquad</div>
 
     <div class="side-heading">
       <span>Projects</span>
-      <button id="new-project" title="New project">+</button>
+      <button id="new-project" title="New project" aria-label="New project">+</button>
     </div>
-    <nav id="project-list"></nav>
+    <nav id="project-list" class="scroll-area"></nav>
 
     <div class="side-heading">
       <span>Channels</span>
-      <button id="new-channel" title="New channel">+</button>
+      <button id="new-channel" title="New channel" aria-label="New channel">+</button>
     </div>
-    <nav id="channel-list"></nav>
+    <nav id="channel-list" class="scroll-area"></nav>
   </aside>
 
   <!-- Middle: the group chat -->
-  <main id="chat">
+  <main id="chat" class="glass">
     <header id="chat-header">
-      <span id="chat-title">Pick a project</span>
-      <span id="chat-purpose"></span>
+      <button id="toggle-sidebar" class="icon-btn" title="Projects and channels" aria-label="Toggle sidebar">☰</button>
+      <div class="chat-heading">
+        <span id="chat-title">Pick a project</span>
+        <span id="chat-purpose"></span>
+      </div>
+      <button id="toggle-panel" class="icon-btn" title="Tasks and agents" aria-label="Toggle tasks panel">▦</button>
     </header>
-    <div id="messages"></div>
-    <form id="message-form">
-      <input id="message-input" type="text" placeholder="Message…  (mention an agent with @Name)"
-             autocomplete="off" disabled>
-      <button type="submit" disabled>Send</button>
-    </form>
+
+    <div id="messages-wrap">
+      <div id="messages" class="scroll-area"></div>
+      <button id="new-messages-pill" class="hidden" type="button">↓ New messages</button>
+    </div>
+
+    <div id="composer-wrap">
+      <!-- @mention autocomplete -->
+      <div id="mention-dropdown" class="hidden" role="listbox" aria-label="Mention an agent"></div>
+      <form id="message-form">
+        <input id="message-input" type="text" placeholder="Message…  type @ to mention an agent"
+               autocomplete="off" disabled>
+        <button type="submit" disabled>Send</button>
+      </form>
+    </div>
   </main>
 
   <!-- Right: tasks and agents -->
-  <aside id="panel">
+  <aside id="panel" class="glass">
     <div class="side-heading">
       <span>Tasks</span>
-      <button id="new-task" title="New task">+</button>
+      <button id="new-task" title="New task" aria-label="New task">+</button>
     </div>
-    <div id="task-list"></div>
+    <div id="task-list" class="scroll-area"></div>
 
     <div class="side-heading">
       <span>Agents</span>
-      <button id="new-agent" title="New agent">+</button>
+      <button id="new-agent" title="New agent" aria-label="New agent">+</button>
     </div>
-    <div id="agent-list"></div>
+    <div id="agent-list" class="scroll-area"></div>
   </aside>
 </div>
 
+<!-- Generic glass modal used instead of browser prompt() -->
+<div id="modal" class="overlay hidden">
+  <form id="modal-form" class="dialog-box glass-strong">
+    <h2 id="modal-title"></h2>
+    <div id="modal-fields"></div>
+    <div class="dialog-actions">
+      <button type="button" id="modal-cancel">Cancel</button>
+      <button type="submit" id="modal-submit">Create</button>
+    </div>
+  </form>
+</div>
+
 <!-- Token dialog: shown once when an agent is created -->
-<div id="token-dialog" class="hidden">
-  <div class="dialog-box">
+<div id="token-dialog" class="overlay hidden">
+  <div class="dialog-box glass-strong">
     <h2>Agent created</h2>
     <p>Copy this token now. It is shown only once.<br>
        Give it to the agent so it can connect to DevSquad.</p>
@@ -68,6 +98,8 @@
     </div>
   </div>
 </div>
+
+<div id="toast" class="hidden" role="status"></div>
 
 <script src="/app.js"></script>
 </body>
