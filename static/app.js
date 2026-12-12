@@ -1225,7 +1225,9 @@ function renderPresence() {
   const rows = state.presence.filter((row) => row.channel_id === state.channelId);
   for (const row of rows) {
     const profile = profileFor(row.agent_name, "agent");
-    const verb = row.kind === "thinking" ? "is thinking" : "is typing";
+    const verb = row.label
+      ? `is ${row.label.replace(/…$/, "")}`
+      : row.kind === "thinking" ? "is thinking" : "is typing";
     const div = document.createElement("div");
     div.className = "message presence-bubble";
     div.setAttribute("role", "status");

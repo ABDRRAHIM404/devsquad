@@ -3,7 +3,11 @@
 //! agent, DevSquad itself calls an OpenAI-compatible chat API
 //! (free NVIDIA NIM by default) with the project context — #rules,
 //! #decisions, open tasks, recent channel messages — and posts the
-//! reply in the same channel as that agent.
+//! reply in the same channel as that agent. Since v0.5.7 the
+//! assistant also gets read-only tools (list/read channels, search
+//! messages, list tasks) via OpenAI-style function calling, with a
+//! smaller starting context pack and a plain-chat fallback when a
+//! provider/model rejects tools.
 //!
 //! Design notes:
 //! - Triggering never blocks the poster: `on_message` only sends an
@@ -33,8 +37,15 @@ use std::time::{Duration, Instant};
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Minimum gap between two reply starts for the same agent.
 const MIN_INTERVAL: Duration = Duration::from_secs(5);
-/// Recent channel messages included as context.
+/// Recent channel messages in the no-tools fallback pack.
 const CONTEXT_MESSAGES: i64 = 30;
+/// Recent messages in the smaller tools pack (the agent can fetch
+/// more with read_channel / search_messages when it needs them).
+const TOOLS_CONTEXT_MESSAGES: i64 = 10;
+/// Tool execution rounds before a final no-tools answer is forced.
+const MAX_TOOL_ROUNDS: usize = 4;
+/// Total wall-clock budget for one reply incl. tool rounds.
+const TOTAL_BUDGET: Duration = Duration::from_secs(170);
 
 // ------------------------------------------------------------ mentions
 
@@ -131,6 +142,15 @@ pub fn build_messages(
     agent: &ApiAgent,
     channel_id: i64,
 ) -> Result<Vec<Value>, String> {
+    build_messages_mode(conn, agent, channel_id, false)
+}
+
+pub fn build_messages_mode(
+    conn: &rusqlite::Connection,
+    agent: &ApiAgent,
+    channel_id: i64,
+    use_tools: bool,
+) -> Result<Vec<Value>, String> {
     let (project_id, channel_name, _) = db::get_channel(conn, channel_id)?
         .ok_or_else(|| format!("channel {channel_id} not found"))?;
     let (project_name, project_description) = db::get_project(conn, project_id)?
@@ -160,6 +180,22 @@ pub fn build_messages(
         tasks_text = "(no open tasks)\n".to_string();
     }
 
+    let capability = if use_tools {
+        "- You have read-only tools: list_channels, read_channel, search_messages, \
+         list_tasks. Use them when asked about other channels, older history, or \
+         anything not in the context below — do not guess. Cite the channel (and \
+         message id when useful) for facts you fetched. You cannot run code, read \
+         files, browse the web, post anywhere except this reply, or claim tasks. \
+         Never claim you did something you cannot do; suggest who could."
+    } else {
+        "- You are chat-only: you cannot run code, read files, browse, or claim tasks. \
+         Never claim you did something you cannot do; suggest who could."
+    };
+    let tasks_section = if use_tools {
+        String::new() // list_tasks tool covers this; keep the pack small
+    } else {
+        format!("=== Open tasks ===\n{tasks_text}")
+    };
     let system = format!(
         "You are {name}, an AI assistant living inside DevSquad, the group chat \
          where Abderrahim and his agents work on the project \"{project_name}\". \
@@ -172,12 +208,10 @@ pub fn build_messages(
          - Follow #rules and the locked choices in #decisions. Do not re-argue them.\n\
          - Questions for Abderrahim belong in #general. Project work stays inside DevSquad.\n\
          - Never invent data, schedules, prices or facts. If you do not know, say so.\n\
-         - You are chat-only: you cannot run code, read files, browse, or claim tasks. \
-         Never claim you did something you cannot do; suggest who could.\n\
+         {capability}\n\
          - Keep answers short and clear. Reply in the language of the message that mentioned you.\n\n\
          === #rules ===\n{rules}\n\
-         === #decisions (locked) ===\n{decisions}\n\
-         === Open tasks ===\n{tasks_text}",
+         === #decisions (locked) ===\n{decisions}\n{tasks_section}",
         name = agent.name,
         description = if project_description.is_empty() {
             String::new()
@@ -187,7 +221,12 @@ pub fn build_messages(
     );
 
     let mut messages = vec![json!({ "role": "system", "content": system })];
-    let recent = db::list_messages(conn, channel_id, 0, CONTEXT_MESSAGES)?;
+    let recent = db::list_messages(
+        conn,
+        channel_id,
+        0,
+        if use_tools { TOOLS_CONTEXT_MESSAGES } else { CONTEXT_MESSAGES },
+    )?;
     if let Some(list) = recent.as_array() {
         for message in list {
             let author = message["author_name"].as_str().unwrap_or("?");
@@ -219,6 +258,9 @@ pub enum ApiError {
     Proxy,
     Network,
     BadResponse,
+    /// Provider rejected the tools payload (400/422 on first call):
+    /// caller retries once without tools using the old context pack.
+    ToolsRejected,
 }
 
 impl ApiError {
@@ -244,6 +286,7 @@ impl ApiError {
                 "could not reach the API (network) — is the PC online?".into()
             }
             ApiError::BadResponse => "the API sent an answer I could not read".into(),
+            ApiError::ToolsRejected => "the model does not accept tools".into(),
         }
     }
 }
@@ -283,7 +326,45 @@ fn map_ureq_error(error: ureq::Error, proxy_enabled: bool) -> ApiError {
     }
 }
 
-/// One chat completion. Returns the assistant's reply text.
+/// One raw chat-completions request. Returns the parsed JSON.
+fn chat_request(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    messages: &[Value],
+    tools: Option<&Value>,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+) -> Result<Value, ApiError> {
+    let agent = http_agent(proxy, timeout)?;
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 1024,
+    });
+    if let Some(tools) = tools {
+        payload["tools"] = tools.clone();
+        payload["tool_choice"] = json!("auto");
+    }
+    let response = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", key.trim()))
+        .send_json(payload)
+        .map_err(|e| map_ureq_error(e, proxy.enabled))?;
+    response.into_json().map_err(|_| ApiError::BadResponse)
+}
+
+fn reply_text(value: &Value) -> String {
+    value["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// One chat completion without tools. Returns the reply text.
 pub fn chat_completion(
     base_url: &str,
     model: &str,
@@ -291,28 +372,298 @@ pub fn chat_completion(
     messages: &[Value],
     proxy: &ProxyConfig,
 ) -> Result<String, ApiError> {
-    let agent = http_agent(proxy, CALL_TIMEOUT)?;
-    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let response = agent
-        .post(&url)
-        .set("Authorization", &format!("Bearer {}", key.trim()))
-        .send_json(json!({
-            "model": model,
-            "messages": messages,
-            "temperature": 0.7,
-            "max_tokens": 1024,
-        }))
-        .map_err(|e| map_ureq_error(e, proxy.enabled))?;
-    let value: Value = response.into_json().map_err(|_| ApiError::BadResponse)?;
-    let content = value["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string();
+    let value = chat_request(base_url, model, key, messages, None, proxy, CALL_TIMEOUT)?;
+    let content = reply_text(&value);
     if content.is_empty() {
         return Err(ApiError::BadResponse);
     }
     Ok(truncate(&content, 8000))
+}
+
+// ---------------------------------------------------------------- tools
+// Read-only function calling (v0.5.7): the API agent can list/read
+// channels it is a member of, search messages, and list tasks.
+// No write tools: her reply message is the only post she can make.
+
+fn tool_definitions() -> Value {
+    json!([
+        {"type": "function", "function": {
+            "name": "list_channels",
+            "description": "List channels in this project with message counts.",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+        }},
+        {"type": "function", "function": {
+            "name": "read_channel",
+            "description": "Read recent messages from a channel in this project (oldest first). Use before_id to page further back.",
+            "parameters": {"type": "object", "properties": {
+                "channel": {"type": "string", "description": "Channel name, e.g. building (or numeric id as string)"},
+                "limit": {"type": "integer", "description": "Max messages, 1-50, default 20"},
+                "before_id": {"type": "integer", "description": "Only messages with id below this"}
+            }, "required": ["channel"], "additionalProperties": false}
+        }},
+        {"type": "function", "function": {
+            "name": "search_messages",
+            "description": "Search message text across this project (or one channel). Returns matching snippets with channel, author, date, message id.",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string"},
+                "channel": {"type": "string", "description": "Optional channel name to limit the search"},
+                "limit": {"type": "integer", "description": "Max results, 1-20, default 10"}
+            }, "required": ["query"], "additionalProperties": false}
+        }},
+        {"type": "function", "function": {
+            "name": "list_tasks",
+            "description": "List tasks in this project, optionally filtered by status (todo, building, review, done).",
+            "parameters": {"type": "object", "properties": {
+                "status": {"type": "string"}
+            }, "additionalProperties": false}
+        }}
+    ])
+}
+
+fn tool_error(message: &str) -> String {
+    json!({ "error": message }).to_string()
+}
+
+/// Resolve a channel argument (name, "#name", or id) inside the
+/// project. None when it does not exist there.
+fn resolve_channel(conn: &rusqlite::Connection, project_id: i64, arg: &Value) -> Option<(i64, String)> {
+    let channels = db::list_channels(conn, project_id).ok()?;
+    let list = channels.as_array()?;
+    let wanted_id = arg.as_i64().or_else(|| arg.as_str()?.trim().parse().ok());
+    let wanted_name = arg.as_str().map(|s| s.trim().trim_start_matches('#').to_lowercase());
+    for channel in list {
+        let id = channel["id"].as_i64()?;
+        let name = channel["name"].as_str()?;
+        if Some(id) == wanted_id || wanted_name.as_deref() == Some(&name.to_lowercase()) {
+            return Some((id, name.to_string()));
+        }
+    }
+    None
+}
+
+fn compact_message(message: &Value, max_body: usize) -> Value {
+    json!({
+        "id": message["id"],
+        "author": message["author_name"],
+        "body": truncate(message["body"].as_str().unwrap_or(""), max_body),
+        "created_at": message["created_at"],
+    })
+}
+
+/// Execute one tool call server-side. Membership is re-checked on
+/// every call; results are capped and never contain secrets.
+fn execute_tool(
+    db: &SharedDb,
+    agent: &ApiAgent,
+    project_id: i64,
+    reply_channel_id: i64,
+    name: &str,
+    args: &Value,
+) -> String {
+    let conn = match db.lock() {
+        Ok(conn) => conn,
+        Err(_) => return tool_error("database unavailable"),
+    };
+    if !db::agent_can_access_project(&conn, agent.id, project_id).unwrap_or(false) {
+        return tool_error("you are not a member of this project");
+    }
+    let label = match name {
+        "read_channel" => {
+            let channel = args.get("channel").cloned().unwrap_or(Value::Null);
+            match resolve_channel(&conn, project_id, &channel) {
+                Some((_, channel_name)) => format!("reading #{channel_name}…"),
+                None => "reading a channel…".to_string(),
+            }
+        }
+        "search_messages" => "searching messages…".to_string(),
+        "list_channels" => "listing channels…".to_string(),
+        "list_tasks" => "checking tasks…".to_string(),
+        _ => "thinking…".to_string(),
+    };
+    let _ = db::set_thinking_label(&conn, agent.id, reply_channel_id, &label);
+
+    let result: Value = match name {
+        "list_channels" => {
+            let channels = db::list_channels(&conn, project_id).unwrap_or_else(|_| json!([]));
+            let slim: Vec<Value> = channels
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .map(|c| json!({
+                            "id": c["id"], "name": c["name"],
+                            "purpose": c["purpose"],
+                            "message_count": c["message_count"],
+                        }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "channels": slim })
+        }
+        "read_channel" => {
+            let channel_arg = args.get("channel").cloned().unwrap_or(Value::Null);
+            match resolve_channel(&conn, project_id, &channel_arg) {
+                None => return tool_error("channel not found in this project"),
+                Some((channel_id, channel_name)) => {
+                    let limit = args["limit"].as_i64().unwrap_or(20).clamp(1, 50);
+                    let messages = match args["before_id"].as_i64() {
+                        Some(before) => db::list_messages_page(
+                            &conn, channel_id, Some(before), None, None, limit, None, None,
+                        )
+                        .map(|page| page["messages"].clone()),
+                        None => db::list_messages(&conn, channel_id, 0, limit),
+                    }
+                    .unwrap_or_else(|_| json!([]));
+                    let slim: Vec<Value> = messages
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter(|m| m["deleted"].as_bool() != Some(true))
+                                .map(|m| compact_message(m, 1000))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({ "channel": channel_name, "messages": slim })
+                }
+            }
+        }
+        "search_messages" => {
+            let query = args["query"].as_str().unwrap_or("").trim();
+            if query.is_empty() {
+                return tool_error("query is empty");
+            }
+            let channel_id = match args.get("channel") {
+                None | Some(Value::Null) => None,
+                Some(channel_arg) => match resolve_channel(&conn, project_id, channel_arg) {
+                    Some((id, _)) => Some(id),
+                    None => return tool_error("channel not found in this project"),
+                },
+            };
+            let limit = args["limit"].as_i64().unwrap_or(10).clamp(1, 20);
+            let hits = db::search_messages(&conn, project_id, query, channel_id, limit)
+                .unwrap_or_else(|_| json!([]));
+            let slim: Vec<Value> = hits
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .map(|m| json!({
+                            "id": m["id"],
+                            "channel": m["channel_name"],
+                            "author": m["author_name"],
+                            "snippet": truncate(m["body"].as_str().unwrap_or(""), 400),
+                            "created_at": m["created_at"],
+                        }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "query": query, "results": slim })
+        }
+        "list_tasks" => {
+            let status = args["status"].as_str().map(|s| s.trim().to_lowercase());
+            if let Some(status) = &status {
+                if !matches!(status.as_str(), "todo" | "building" | "review" | "done") {
+                    return tool_error("status must be todo, building, review or done");
+                }
+            }
+            let tasks = db::list_tasks(&conn, project_id).unwrap_or_else(|_| json!([]));
+            let slim: Vec<Value> = tasks
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter(|t| status.as_deref().is_none_or(|s| t["status"].as_str() == Some(s)))
+                        .take(50)
+                        .map(|t| json!({
+                            "id": t["id"], "title": t["title"],
+                            "status": t["status"], "assignee": t["assignee"],
+                            "description": truncate(t["description"].as_str().unwrap_or(""), 500),
+                        }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "tasks": slim })
+        }
+        _ => return tool_error(&format!("unknown tool {name}")),
+    };
+    truncate(&result.to_string(), 12000)
+}
+
+/// Chat with read-only tools: up to MAX_TOOL_ROUNDS tool rounds,
+/// then one forced final answer. First-call 400/422 (provider or
+/// model rejects tools) becomes ToolsRejected for the fallback.
+fn chat_with_tools(
+    db: &SharedDb,
+    agent: &ApiAgent,
+    project_id: i64,
+    reply_channel_id: i64,
+    messages: &[Value],
+    proxy: &ProxyConfig,
+) -> Result<String, ApiError> {
+    let started = Instant::now();
+    let tools = tool_definitions();
+    let mut conversation: Vec<Value> = messages.to_vec();
+    for round in 0..=MAX_TOOL_ROUNDS {
+        let remaining = TOTAL_BUDGET.saturating_sub(started.elapsed());
+        if remaining < Duration::from_secs(5) {
+            return Err(ApiError::Timeout);
+        }
+        let with_tools = round < MAX_TOOL_ROUNDS;
+        let value = chat_request(
+            &agent.base_url,
+            &agent.model,
+            &agent.key,
+            &conversation,
+            if with_tools { Some(&tools) } else { None },
+            proxy,
+            remaining.min(CALL_TIMEOUT),
+        )
+        .map_err(|error| {
+            if round == 0 && matches!(error, ApiError::Http(400) | ApiError::Http(422)) {
+                eprintln!("assistant: provider rejected tools, falling back to plain chat");
+                ApiError::ToolsRejected
+            } else {
+                error
+            }
+        })?;
+        let message = value["choices"][0]["message"].clone();
+        let tool_calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
+        if tool_calls.is_empty() || !with_tools {
+            let content = reply_text(&value);
+            if content.is_empty() {
+                return Err(ApiError::BadResponse);
+            }
+            return Ok(truncate(&content, 8000));
+        }
+        // Echo the assistant turn (with tool_calls) then one tool
+        // result per call, as the OpenAI protocol expects.
+        conversation.push(json!({
+            "role": "assistant",
+            "content": message["content"].clone(),
+            "tool_calls": tool_calls,
+        }));
+        for call in &tool_calls {
+            let call_id = call["id"].as_str().unwrap_or("call").to_string();
+            let function_name = call["function"]["name"].as_str().unwrap_or("").to_string();
+            let raw_args = call["function"]["arguments"].clone();
+            let args: Value = match &raw_args {
+                Value::String(text) => serde_json::from_str(text).unwrap_or(Value::Null),
+                other => other.clone(),
+            };
+            let result = if args.is_null() && !raw_args.is_null() {
+                tool_error("malformed tool arguments")
+            } else {
+                execute_tool(db, agent, project_id, reply_channel_id, &function_name, &args)
+            };
+            conversation.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": function_name,
+                "content": result,
+            }));
+        }
+        if let Ok(conn) = db.lock() {
+            let _ = db::set_thinking_label(&conn, agent.id, reply_channel_id, "thinking…");
+        }
+    }
+    Err(ApiError::BadResponse)
 }
 
 /// Test a config without saving: GET {base}/models with the key.
@@ -542,14 +893,33 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
         let _ = db::set_thinking(&conn, agent.id, channel_id);
         db::set_api_status(&conn, agent.id, "thinking");
         db::touch_agent(&conn, agent.id);
-        let messages = build_messages(&conn, agent, channel_id);
+        let messages = build_messages_mode(&conn, agent, channel_id, true);
+        let project_id = db::project_of_channel(&conn, channel_id).ok().flatten();
         let proxy = db::get_proxy_config(&conn).unwrap_or_default();
-        (messages, proxy)
+        (messages, project_id, proxy)
     };
-    let (messages, proxy) = prepared;
-    let outcome = match messages {
-        Ok(messages) => chat_completion(&agent.base_url, &agent.model, &agent.key, &messages, &proxy),
-        Err(_) => Err(ApiError::BadResponse),
+    let (messages, project_id, proxy) = prepared;
+    let outcome = match (messages, project_id) {
+        (Ok(messages), Some(project_id)) => {
+            match chat_with_tools(db, agent, project_id, channel_id, &messages, &proxy) {
+                Err(ApiError::ToolsRejected) => {
+                    // Provider/model does not accept tools: one retry
+                    // with the old, bigger context pack, no tools.
+                    let fallback = db
+                        .lock()
+                        .ok()
+                        .and_then(|conn| build_messages(&conn, agent, channel_id).ok());
+                    match fallback {
+                        Some(messages) => chat_completion(
+                            &agent.base_url, &agent.model, &agent.key, &messages, &proxy,
+                        ),
+                        None => Err(ApiError::BadResponse),
+                    }
+                }
+                other => other,
+            }
+        }
+        _ => Err(ApiError::BadResponse),
     };
     let body = match outcome {
         Ok(text) => text,
@@ -973,5 +1343,201 @@ mod tests {
             assert!(Instant::now() < deadline, "reply-triggered answer never arrived");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+    /// Mock API answering a sequence of (status, body), capturing
+    /// every raw request.
+    fn mock_api_sequence(
+        responses: Vec<(u16, String)>,
+    ) -> (String, std::sync::mpsc::Receiver<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in &responses {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut request = String::new();
+                let mut buffer = [0u8; 16384];
+                let mut content_length = 0usize;
+                loop {
+                    let read = stream.read(&mut buffer).unwrap_or(0);
+                    if read == 0 { break; }
+                    request.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                    if let Some(split) = request.find("\r\n\r\n") {
+                        for line in request[..split].lines() {
+                            if line.to_lowercase().starts_with("content-length:") {
+                                content_length = line[15..].trim().parse().unwrap_or(0);
+                            }
+                        }
+                        if request.len() - (split + 4) >= content_length { break; }
+                    }
+                }
+                requests.push(request);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+            let _ = tx.send(requests);
+        });
+        (format!("http://127.0.0.1:{port}/v1"), rx)
+    }
+
+    fn tool_call_body(id: &str, name: &str, args: &str) -> String {
+        json!({"choices": [{"message": {
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": id, "type": "function",
+                "function": {"name": name, "arguments": args}}]
+        }}]}).to_string()
+    }
+
+    fn seed_tool_project(base: &str) -> (SharedDb, i64, i64, i64) {
+        let shared = test_shared_db();
+        let (project_id, general_id, building_id) = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "Demo", "").unwrap();
+            let nova = db::create_api_agent(&conn, "Nova", base, "mock-model", "nvapi-x1234").unwrap();
+            db::add_agent_to_project(&conn, project_id, nova).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            let find = |name: &str| channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == name).unwrap()["id"].as_i64().unwrap();
+            let (general_id, building_id) = (find("general"), find("building"));
+            db::post_message(&conn, building_id, "agent", "Astro",
+                "Alsa dataset has 2017 stops, pipeline next").unwrap();
+            let secret = db::post_message(&conn, building_id, "human", "You",
+                "deleted secret zebra").unwrap();
+            db::delete_message(&conn, secret, "human", "You", true).unwrap();
+            db::post_message(&conn, general_id, "human", "You",
+                "@Nova what did Astro say in building?").unwrap();
+            (project_id, general_id, building_id)
+        };
+        (shared, project_id, general_id, building_id)
+    }
+
+    fn wait_for_body(shared: &SharedDb, channel_id: i64, body: &str) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            {
+                let conn = shared.lock().unwrap();
+                let messages = db::list_messages(&conn, channel_id, 0, 50).unwrap();
+                if messages.as_array().unwrap().iter().any(|m| m["body"] == body) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "message {body:?} never arrived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn tool_round_trip_reads_other_channel_and_searches() {
+        let (base, rx) = mock_api_sequence(vec![
+            (200, tool_call_body("call1", "read_channel", r#"{"channel":"building"}"#)),
+            (200, tool_call_body("call2", "search_messages", r#"{"query":"2017 stops"}"#)),
+            (200, r#"{"choices":[{"message":{"content":"Astro said 2017 stops (#building)."}}]}"#.to_string()),
+        ]);
+        let (shared, project_id, general_id, _building) = seed_tool_project(&base);
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: "@Nova what did Astro say in building?".to_string(),
+        }).unwrap();
+        wait_for_body(&shared, general_id, "Astro said 2017 stops (#building).");
+        let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("read_channel"), "tools offered");
+        // Tool result fed back contains the other channel's message.
+        assert!(requests[1].contains("2017 stops"), "{}", requests[1]);
+        assert!(requests[1].contains("call1"));
+        // Search result also fed back, deleted body never included.
+        assert!(requests[2].contains("call2"));
+        assert!(!requests[2].contains("zebra"), "deleted body leaked");
+        let _ = project_id;
+    }
+
+    #[test]
+    fn tools_enforce_membership_and_presence_label() {
+        let shared = test_shared_db();
+        let conn = shared.lock().unwrap();
+        let project_id = db::create_project(&conn, "Demo", "").unwrap();
+        let other_id = db::create_project(&conn, "Other", "").unwrap();
+        let nova_id = db::create_api_agent(&conn, "Nova", "http://127.0.0.1:9/v1", "m", "nvapi-x1234").unwrap();
+        db::add_agent_to_project(&conn, project_id, nova_id).unwrap();
+        let channels = db::list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+        let agent = db::get_api_agent(&conn, nova_id).unwrap().unwrap();
+        drop(conn);
+
+        // Member project: works and sets the presence label.
+        let out = execute_tool(&shared, &agent, project_id, general_id,
+            "search_messages", &json!({"query": "anything"}));
+        assert!(out.contains("results"), "{out}");
+        {
+            let conn = shared.lock().unwrap();
+            let presence = db::list_presence(&conn, Some(project_id), None).unwrap();
+            assert_eq!(presence[0]["label"], "searching messages…");
+        }
+        // Non-member project: denied for every tool.
+        for name in ["list_channels", "read_channel", "search_messages", "list_tasks"] {
+            let out = execute_tool(&shared, &agent, other_id, general_id,
+                name, &json!({"channel": "general", "query": "x"}));
+            assert!(out.contains("not a member"), "{name}: {out}");
+        }
+        // Unknown channel / malformed status are graceful errors.
+        let out = execute_tool(&shared, &agent, project_id, general_id,
+            "read_channel", &json!({"channel": "nope"}));
+        assert!(out.contains("not found"), "{out}");
+        let out = execute_tool(&shared, &agent, project_id, general_id,
+            "list_tasks", &json!({"status": "banana"}));
+        assert!(out.contains("status must be"), "{out}");
+    }
+
+    #[test]
+    fn tools_rejected_falls_back_to_plain_chat() {
+        let (base, rx) = mock_api_sequence(vec![
+            (400, r#"{"error":"tools not supported"}"#.to_string()),
+            (200, r#"{"choices":[{"message":{"content":"Plain fallback answer."}}]}"#.to_string()),
+        ]);
+        let (shared, _project, general_id, _building) = seed_tool_project(&base);
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: "@Nova hi".to_string(),
+        }).unwrap();
+        wait_for_body(&shared, general_id, "Plain fallback answer.");
+        let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("\"tools\""));
+        assert!(!requests[1].contains("\"tools\""), "fallback must not send tools");
+    }
+
+    #[test]
+    fn tool_rounds_capped_then_final_answer() {
+        let mut responses: Vec<(u16, String)> = (0..MAX_TOOL_ROUNDS)
+            .map(|i| (200, tool_call_body(&format!("c{i}"), "list_channels", "{}")))
+            .collect();
+        responses.push((200,
+            r#"{"choices":[{"message":{"content":"Final after tools."}}]}"#.to_string()));
+        let (base, rx) = mock_api_sequence(responses);
+        let (shared, _project, general_id, _building) = seed_tool_project(&base);
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: "@Nova hi".to_string(),
+        }).unwrap();
+        wait_for_body(&shared, general_id, "Final after tools.");
+        let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(requests.len(), MAX_TOOL_ROUNDS + 1);
+        assert!(!requests[MAX_TOOL_ROUNDS].contains("\"tools\""),
+            "final round must force an answer without tools");
     }
 }

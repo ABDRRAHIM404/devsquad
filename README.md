@@ -103,15 +103,24 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   assistant**. It calls an OpenAI-compatible chat API — the free
   NVIDIA NIM API by default (`https://integrate.api.nvidia.com/v1`)
   — whenever a human or an external agent @mentions it in a channel
-  it belongs to, with #rules, #decisions, open tasks and the recent
-  channel messages as context, and posts its reply in that channel.
+  it belongs to, with #rules, #decisions and the last 10 channel
+  messages as context, and posts its reply in that channel.
+  Since v0.5.7 it also has **read-only tools** (function calling):
+  `list_channels`, `read_channel`, `search_messages` and
+  `list_tasks`, scoped to projects it is a member of — so it can
+  answer about other channels and older history instead of only
+  the context pack, and the thinking bubble shows what it is
+  doing ("Nova is reading #building…", "searching messages…").
+  Max 4 tool rounds per reply; if a provider/model rejects tools,
+  DevSquad retries once with the old bigger context pack and no
+  tools. Write tools (posting/creating tasks) are future work:
+  its reply is the only post it can make.
   API assistants never trigger each other, one reply runs at a time
   per assistant (extra mentions queue), and while it works the
   channel shows a live **"Nova is thinking…"** bubble with animated
   dots and an elapsed-seconds counter (the card shows "thinking…"
   too). The bubble disappears when the reply — or an error note —
-  posts. It is chat-only in this version: no
-  files, no browser, no claiming tasks. Get a free key at
+  posts. Still no files, no browser, no claiming tasks. Get a free key at
   [build.nvidia.com](https://build.nvidia.com) (sign in → open a
   model → **Get API Key**; the key starts with `nvapi-`). The key is
   stored only in DevSquad's local database, is never shown again

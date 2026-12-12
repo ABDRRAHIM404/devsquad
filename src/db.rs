@@ -162,6 +162,9 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     ] {
         ensure_column(conn, "agents", column, definition)?;
     }
+    // Migration (v0.5.7): presence label ("reading #building",
+    // "searching…") for API-agent tool activity.
+    ensure_column(conn, "agent_presence", "label", "TEXT NOT NULL DEFAULT ''")?;
     // Migration (v0.5.4): message replies, edits, soft deletes.
     for (column, definition) in [
         ("reply_to_id", "INTEGER"),
@@ -1012,6 +1015,52 @@ pub fn list_messages_page(
     }))
 }
 
+/// Search non-deleted messages in one project (API-agent tool,
+/// v0.5.7). Case-insensitive substring match; LIKE wildcards in the
+/// query are escaped so they match literally.
+pub fn search_messages(
+    conn: &Connection,
+    project_id: i64,
+    query: &str,
+    channel_id: Option<i64>,
+    limit: i64,
+) -> DbResult<Value> {
+    let limit = limit.clamp(1, 20);
+    let escaped = query
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let mut stmt = conn
+        .prepare(
+            "SELECT m.id, m.channel_id, c.name, m.author_name, m.body, m.created_at
+             FROM messages m JOIN channels c ON c.id = m.channel_id
+             WHERE c.project_id = ?1 AND m.deleted_at IS NULL
+               AND (?2 IS NULL OR m.channel_id = ?2)
+               AND m.body LIKE ?3 ESCAPE '\\' COLLATE NOCASE
+             ORDER BY m.id DESC LIMIT ?4",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(params![project_id, channel_id, pattern, limit], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "channel_id": row.get::<_, i64>(1)?,
+                "channel_name": row.get::<_, String>(2)?,
+                "author_name": row.get::<_, String>(3)?,
+                "body": row.get::<_, String>(4)?,
+                "created_at": row.get::<_, i64>(5)?,
+            }))
+        })
+        .map_err(err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(err)?);
+    }
+    out.reverse();
+    Ok(Value::Array(out))
+}
+
 // --------------------------------------------------------------- presence
 
 /// External agents refresh typing at least this often; without a
@@ -1038,24 +1087,36 @@ pub fn set_presence(
     kind: &str,
     ttl_seconds: i64,
 ) -> DbResult<i64> {
+    set_presence_label(conn, agent_id, channel_id, kind, ttl_seconds, "")
+}
+
+pub fn set_presence_label(
+    conn: &Connection,
+    agent_id: i64,
+    channel_id: i64,
+    kind: &str,
+    ttl_seconds: i64,
+    label: &str,
+) -> DbResult<i64> {
     if !matches!(kind, "typing" | "thinking") {
         return Err("presence kind must be typing or thinking".into());
     }
     let started = now();
     let expires = started + ttl_seconds.max(1);
     conn.execute(
-        "INSERT INTO agent_presence (agent_id, channel_id, kind, started_at, expires_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO agent_presence (agent_id, channel_id, kind, started_at, expires_at, label)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(agent_id) DO UPDATE SET
             channel_id = excluded.channel_id,
             kind = excluded.kind,
+            label = excluded.label,
             started_at = CASE
                 WHEN agent_presence.channel_id = excluded.channel_id
                  AND agent_presence.kind = excluded.kind
                  AND agent_presence.expires_at > ?4
                 THEN agent_presence.started_at ELSE excluded.started_at END,
             expires_at = excluded.expires_at",
-        params![agent_id, channel_id, kind, started, expires],
+        params![agent_id, channel_id, kind, started, expires, label],
     )
     .map_err(err)?;
     Ok(expires)
@@ -1067,6 +1128,15 @@ pub fn set_typing(conn: &Connection, agent_id: i64, channel_id: i64) -> DbResult
 
 pub fn set_thinking(conn: &Connection, agent_id: i64, channel_id: i64) -> DbResult<i64> {
     set_presence(conn, agent_id, channel_id, "thinking", THINKING_TTL_SECONDS)
+}
+
+pub fn set_thinking_label(
+    conn: &Connection,
+    agent_id: i64,
+    channel_id: i64,
+    label: &str,
+) -> DbResult<i64> {
+    set_presence_label(conn, agent_id, channel_id, "thinking", THINKING_TTL_SECONDS, label)
 }
 
 pub fn clear_presence(conn: &Connection, agent_id: i64, channel_id: Option<i64>) {
@@ -1106,7 +1176,7 @@ pub fn list_presence(
     let mut stmt = conn
         .prepare(
             "SELECT p.agent_id, a.name, a.kind, p.channel_id, p.kind,
-                    p.started_at, p.expires_at
+                    p.started_at, p.expires_at, p.label
              FROM agent_presence p
              JOIN agents a ON a.id = p.agent_id
              JOIN channels c ON c.id = p.channel_id
@@ -1125,6 +1195,7 @@ pub fn list_presence(
                 "kind": row.get::<_, String>(4)?,
                 "started_at": row.get::<_, i64>(5)?,
                 "expires_at": row.get::<_, i64>(6)?,
+                "label": row.get::<_, String>(7)?,
             }))
         })
         .map_err(err)?;
