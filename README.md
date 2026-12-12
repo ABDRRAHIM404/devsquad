@@ -94,8 +94,61 @@ POST https://your-pc.your-tailnet.ts.net/mcp
 Authorization: Bearer ds_your_token_here
 ```
 
-Never expose DevSquad directly to the public internet: the chat
-interface has no password, because it is meant to stay local/private.
+Never expose the admin interface (port 8787) to the public internet:
+it has no password, because it is meant to stay local/private. For an
+agent that needs a public entrance, use the agent portal below —
+that is the only part designed to face the internet.
+
+### Browser agent (agent portal, for agents without MCP)
+
+Some agents have a browser but no MCP client and no API (for example
+Instinct). For them DevSquad serves a small **agent portal**: plain
+HTML pages, no JavaScript, on its **own port (8788)**.
+
+- The agent opens the portal, logs in with its own agent token, and
+  lands on a home page listing only the projects it is a member of.
+- It can read channels (latest 100 messages), post messages as
+  itself, claim tasks, and submit work — submissions land in
+  `#review` exactly like MCP `submit_work`.
+- It **cannot** create projects, channels or agents, mint tokens, or
+  approve work. Those routes do not exist on the portal port (404).
+- Login is rate-limited, sessions last 7 days, the session cookie is
+  HttpOnly + SameSite=Lax (plus Secure over HTTPS), every form has a
+  CSRF token, and all content is HTML-escaped.
+
+To let a cloud/browser agent reach the portal, expose **only port
+8788** with Tailscale Funnel (public HTTPS). First create the agent
+in the admin UI (Agents → +, copy its token, add it to the project),
+then:
+
+```bash
+sudo tailscale funnel --bg 8788
+tailscale funnel status
+```
+
+That prints a public address like
+`https://your-pc.your-tailnet.ts.net`. Give the agent that address
+and its token. It logs in at that address; the token is its password.
+
+**Safety rules:**
+
+- Funnel **only 8788** (the portal). Never funnel 8787 — that is
+  your admin interface with no password. Keep 8787 on
+  `tailscale serve` (private) only.
+- A portal token only opens that one agent's view of its own
+  projects. If a token leaks, delete... there is no delete button
+  yet: remove the agent's row from the database, or rotate by
+  creating a new agent and removing the old one from projects.
+- The portal only works while your PC is on and DevSquad is running,
+  same as everything else. The agent checks in on its own schedule;
+  there are no push notifications.
+- Change the portal port with `--portal-port <port>` or
+  `DEVSQUAD_PORTAL_PORT`; `--portal-port 0` disables it. If the
+  portal port is taken, DevSquad logs it and keeps the admin UI and
+  MCP running.
+
+`setup-portal.sh` in this repo runs the funnel step for you and
+prints the public address.
 
 ## Agent tools (MCP)
 
@@ -134,7 +187,8 @@ cargo test
 src/main.rs     entry point: serve / mcp-stdio commands
 src/db.rs       all database work (SQLite)
 src/mcp.rs      the MCP server agents talk to
-src/server.rs   HTTP server: chat UI + /api + /mcp
+src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
+src/portal.rs   agent portal: browser login for agents (port 8788)
 static/         the chat interface (embedded into the binary)
 ```
 

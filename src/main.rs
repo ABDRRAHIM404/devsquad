@@ -2,7 +2,7 @@
 //! together, chatting like a Discord server per project.
 //!
 //! Usage:
-//!   devsquad                      start the server (chat UI + MCP)
+//!   devsquad                      start the server (chat UI + MCP + agent portal)
 //!   devsquad serve --port 8787    same, on a chosen port
 //!   devsquad mcp-stdio            MCP over stdin/stdout, for agents on this PC
 //!                                 (token from --token or $DEVSQUAD_TOKEN)
@@ -10,10 +10,13 @@
 //! Options:
 //!   --db <path>     database file (default ~/.local/share/devsquad/devsquad.db)
 //!   --port <port>   port for serve (default 8787)
+//!   --portal-port <port>  agent portal port (default 8788, 0 disables;
+//!                         or $DEVSQUAD_PORTAL_PORT)
 //!   --token <token> agent token for mcp-stdio
 
 mod db;
 mod mcp;
+mod portal;
 mod server;
 
 use rusqlite::Connection;
@@ -35,6 +38,7 @@ struct Options {
     command: String,
     db_path: PathBuf,
     port: u16,
+    portal_port: u16,
     token: Option<String>,
 }
 
@@ -44,6 +48,10 @@ fn parse_args() -> Options {
         command: "serve".to_string(),
         db_path: default_db_path(),
         port: 8787,
+        portal_port: std::env::var("DEVSQUAD_PORTAL_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8788),
         token: std::env::var("DEVSQUAD_TOKEN").ok(),
     };
     let mut i = 0;
@@ -62,6 +70,12 @@ fn parse_args() -> Options {
                     options.port = port;
                 }
             }
+            "--portal-port" => {
+                i += 1;
+                if let Some(port) = args.get(i).and_then(|p| p.parse().ok()) {
+                    options.portal_port = port;
+                }
+            }
             "--token" => {
                 i += 1;
                 options.token = args.get(i).cloned();
@@ -76,6 +90,7 @@ fn parse_args() -> Options {
                      Options:\n  \
                      --db <path>     database file\n  \
                      --port <port>   port for serve (default 8787)\n  \
+                     --portal-port <port>  agent portal port (default 8788, 0 disables)\n  \
                      --token <token> agent token for mcp-stdio (or $DEVSQUAD_TOKEN)",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -161,6 +176,26 @@ fn main() {
         "mcp-stdio" => run_mcp_stdio(conn, options.token),
         _ => {
             let shared = Arc::new(Mutex::new(conn));
+            // The agent portal runs on its own port in its own thread.
+            // If it cannot start, log it clearly and keep the admin
+            // server (chat UI + MCP) running without it.
+            if options.portal_port == 0 {
+                println!("Agent portal disabled (--portal-port 0).");
+            } else if options.portal_port == options.port {
+                eprintln!(
+                    "agent portal disabled: portal port {} is the same as the admin port",
+                    options.portal_port
+                );
+            } else {
+                let portal_db = Arc::clone(&shared);
+                let portal_port = options.portal_port;
+                std::thread::spawn(move || {
+                    if let Err(e) = portal::serve(portal_db, portal_port) {
+                        eprintln!("agent portal disabled: {e}");
+                        eprintln!("the admin chat UI and MCP keep running normally.");
+                    }
+                });
+            }
             if let Err(e) = server::serve(shared, options.port) {
                 eprintln!("{e}");
                 std::process::exit(1);

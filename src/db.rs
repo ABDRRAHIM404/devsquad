@@ -77,6 +77,16 @@ pub fn init(conn: &Connection) -> DbResult<()> {
             created_at       INTEGER NOT NULL,
             updated_at       INTEGER NOT NULL
         );
+
+        -- Browser sessions for the agent portal (v0.2). Only hashes of
+        -- the session and CSRF tokens are stored, never the raw values.
+        CREATE TABLE IF NOT EXISTS portal_sessions (
+            token_hash TEXT PRIMARY KEY,
+            agent_id   INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+            csrf_hash  TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
         ",
     )
     .map_err(err)
@@ -296,8 +306,9 @@ pub fn hash_token(token: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn new_token() -> String {
-    let mut bytes = [0u8; 24];
+/// Random hex string with `count` bytes of entropy from /dev/urandom.
+pub fn random_hex(count: usize) -> String {
+    let mut bytes = vec![0u8; count];
     if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
         let _ = file.read_exact(&mut bytes);
     } else {
@@ -310,8 +321,11 @@ fn new_token() -> String {
             *byte = ((seed >> (i % 16)) & 0xff) as u8 ^ (i as u8).wrapping_mul(37);
         }
     }
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!("ds_{hex}")
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn new_token() -> String {
+    format!("ds_{}", random_hex(24))
 }
 
 /// Create an agent. Returns (agent_id, token). The token is shown once;
@@ -402,6 +416,122 @@ pub fn agent_by_token(conn: &Connection, token: &str) -> DbResult<Option<(i64, S
         );
     }
     Ok(found)
+}
+
+/// Mark an agent as seen just now (portal and MCP activity).
+pub fn touch_agent(conn: &Connection, agent_id: i64) {
+    let _ = conn.execute(
+        "UPDATE agents SET last_seen_at = ?1 WHERE id = ?2",
+        params![now(), agent_id],
+    );
+}
+
+// ---------------------------------------------------------- portal sessions
+
+/// How long a portal login lasts: 7 days.
+pub const PORTAL_SESSION_SECONDS: i64 = 7 * 24 * 60 * 60;
+
+/// Create a portal browser session for an agent.
+/// Returns (raw session token for the cookie, raw CSRF token for forms).
+/// Only hashes of both are stored.
+pub fn create_portal_session(conn: &Connection, agent_id: i64) -> DbResult<(String, String)> {
+    // Opportunistic cleanup so the table cannot grow forever.
+    let _ = conn.execute(
+        "DELETE FROM portal_sessions WHERE expires_at <= ?1",
+        params![now()],
+    );
+    let session_token = format!("dsps_{}", random_hex(32));
+    // The CSRF token is derived from the session token, so any page can
+    // embed it in forms and the server can verify it against the stored
+    // hash without ever storing the raw value.
+    let csrf_token = hash_token(&format!("csrf:{session_token}"));
+    conn.execute(
+        "INSERT INTO portal_sessions (token_hash, agent_id, csrf_hash, created_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            hash_token(&session_token),
+            agent_id,
+            hash_token(&csrf_token),
+            now(),
+            now() + PORTAL_SESSION_SECONDS
+        ],
+    )
+    .map_err(err)?;
+    Ok((session_token, csrf_token))
+}
+
+/// Resolve a portal session cookie to (agent_id, agent_name, csrf_hash).
+/// Expired sessions are deleted and treated as logged out.
+/// Also updates the agent's last-seen time.
+pub fn portal_session_agent(
+    conn: &Connection,
+    session_token: &str,
+) -> DbResult<Option<(i64, String, String)>> {
+    let token_hash = hash_token(session_token.trim());
+    let found = conn
+        .query_row(
+            "SELECT s.agent_id, a.name, s.csrf_hash, s.expires_at
+             FROM portal_sessions s
+             JOIN agents a ON a.id = s.agent_id
+             WHERE s.token_hash = ?1",
+            params![token_hash],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(err)?;
+    match found {
+        Some((agent_id, name, csrf_hash, expires_at)) if expires_at > now() => {
+            touch_agent(conn, agent_id);
+            Ok(Some((agent_id, name, csrf_hash)))
+        }
+        Some(_) => {
+            let _ = conn.execute(
+                "DELETE FROM portal_sessions WHERE token_hash = ?1",
+                params![token_hash],
+            );
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
+pub fn delete_portal_session(conn: &Connection, session_token: &str) {
+    let _ = conn.execute(
+        "DELETE FROM portal_sessions WHERE token_hash = ?1",
+        params![hash_token(session_token.trim())],
+    );
+}
+
+/// One project by id: (name, description).
+pub fn get_project(conn: &Connection, project_id: i64) -> DbResult<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT name, description FROM projects WHERE id = ?1",
+        params![project_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// One channel by id: (project_id, name, purpose).
+pub fn get_channel(
+    conn: &Connection,
+    channel_id: i64,
+) -> DbResult<Option<(i64, String, String)>> {
+    conn.query_row(
+        "SELECT project_id, name, purpose FROM channels WHERE id = ?1",
+        params![channel_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()
+    .map_err(err)
 }
 
 // ------------------------------------------------------------------- tasks
