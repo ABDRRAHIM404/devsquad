@@ -207,40 +207,104 @@
       This controls DevSquad's own outbound calls only — Tailscale has its
       own separate proxy setting.</p>
 
-    <h3 class="settings-subtitle">🔔 Wake email (SMTP)</h3>
-    <div class="settings-fields">
-      <div class="modal-field settings-host">
-        <label for="settings-smtp-host">SMTP host</label>
-        <input id="settings-smtp-host" type="text" placeholder="smtp.gmail.com"
+    <h3 class="settings-subtitle">🔔 Wake email</h3>
+    <div class="wake-transport-row" role="radiogroup" aria-label="Wake email transport">
+      <label class="wake-transport">
+        <input type="radio" name="wake-transport" value="gmail_api" checked>
+        <span><b>Gmail API</b><small>Recommended — HTTPS 443, works through EveryProxy</small></span>
+      </label>
+      <label class="wake-transport">
+        <input type="radio" name="wake-transport" value="smtp">
+        <span><b>SMTP</b><small>Fallback — direct networks (mail ports often blocked)</small></span>
+      </label>
+    </div>
+
+    <div id="settings-gmail-fields">
+      <p class="modal-note">Wake email must come <b>from your own Gmail</b> so Astro
+        treats it as your instruction. Gmail API sends over HTTPS, so it works
+        at home where SMTP ports 465/587 are blocked. DevSquad asks Google only
+        for the <b>send-only</b> scope — it cannot read your mail.</p>
+      <ol class="settings-steps">
+        <li>Open <b>console.cloud.google.com</b>, create a project (any name).</li>
+        <li>APIs &amp; Services → Library → enable <b>Gmail API</b>.</li>
+        <li>OAuth consent screen → <b>External</b> → fill app name + your email →
+          add <b>yourself as a test user</b>.</li>
+        <li>Credentials → Create credentials → <b>OAuth client ID</b> →
+          <b>Web application</b> → add this exact Authorized redirect URI:</li>
+      </ol>
+      <div class="modal-field">
+        <label for="settings-gmail-redirect">Redirect URI (copy exactly)</label>
+        <input id="settings-gmail-redirect" type="text" readonly
+               value="http://127.0.0.1:8787/oauth/gmail/callback"
                autocomplete="off" spellcheck="false">
       </div>
-      <div class="modal-field settings-port">
-        <label for="settings-smtp-port">Port</label>
-        <input id="settings-smtp-port" type="number" min="1" max="65535"
-               placeholder="587" autocomplete="off">
+      <ol class="settings-steps" start="5">
+        <li>Copy the <b>Client ID</b> and <b>Client Secret</b> here, press
+          <b>Connect Gmail</b>, and approve with your Gmail.</li>
+      </ol>
+      <div class="modal-field">
+        <label for="settings-gmail-client-id">OAuth Client ID</label>
+        <input id="settings-gmail-client-id" type="text" placeholder="….apps.googleusercontent.com"
+               autocomplete="off" spellcheck="false">
       </div>
+      <div class="modal-field">
+        <label for="settings-gmail-client-secret">OAuth Client Secret</label>
+        <input id="settings-gmail-client-secret" type="password" autocomplete="off" spellcheck="false"
+               placeholder="Client secret">
+      </div>
+      <div class="modal-field">
+        <label for="settings-gmail-from">Your Gmail address</label>
+        <input id="settings-gmail-from" type="email" placeholder="you@gmail.com"
+               autocomplete="off" spellcheck="false">
+      </div>
+      <div id="settings-gmail-status" class="settings-status">Not connected</div>
+      <div class="settings-inline-actions">
+        <button type="button" id="settings-gmail-connect">Connect Gmail</button>
+        <button type="button" id="settings-gmail-disconnect" class="hidden">Disconnect</button>
+      </div>
+      <p class="modal-note">Honest note: while your Google app is in
+        <b>Testing</b> mode, Google can expire the connection after about
+        <b>7 days</b> — just press Connect Gmail again. Publishing the app can
+        avoid that, but Google may ask for verification because sending mail is
+        a sensitive scope. The secret and refresh token are stored only in
+        DevSquad's database on this PC and are never shown again.</p>
     </div>
-    <div class="modal-field">
-      <label for="settings-smtp-username">Your Gmail</label>
-      <input id="settings-smtp-username" type="email" placeholder="you@gmail.com"
-             autocomplete="off" spellcheck="false">
+
+    <div id="settings-smtp-fields" class="hidden">
+      <div class="settings-fields">
+        <div class="modal-field settings-host">
+          <label for="settings-smtp-host">SMTP host</label>
+          <input id="settings-smtp-host" type="text" placeholder="smtp.gmail.com"
+                 autocomplete="off" spellcheck="false">
+        </div>
+        <div class="modal-field settings-port">
+          <label for="settings-smtp-port">Port</label>
+          <input id="settings-smtp-port" type="number" min="1" max="65535"
+                 placeholder="587" autocomplete="off">
+        </div>
+      </div>
+      <div class="modal-field">
+        <label for="settings-smtp-username">Your Gmail</label>
+        <input id="settings-smtp-username" type="email" placeholder="you@gmail.com"
+               autocomplete="off" spellcheck="false">
+      </div>
+      <div class="modal-field">
+        <label for="settings-smtp-password">Gmail App Password</label>
+        <input id="settings-smtp-password" type="password" autocomplete="off" spellcheck="false"
+               placeholder="16-letter app password">
+      </div>
+      <p class="modal-note">SMTP needs 2-Step Verification plus an
+        <b>App Password</b> (Google Account → Security → 2-Step Verification →
+        App passwords). At home EveryProxy/carrier blocks SMTP ports, so use
+        Gmail API there; SMTP is for direct/outside-home networks. The app
+        password is stored only on this PC and never shown again.</p>
     </div>
-    <div class="modal-field">
-      <label for="settings-smtp-password">Gmail App Password</label>
-      <input id="settings-smtp-password" type="password" autocomplete="off" spellcheck="false"
-             placeholder="16-letter app password">
-    </div>
+
     <div class="modal-field">
       <label for="settings-smtp-test-to">Send a test email to</label>
       <input id="settings-smtp-test-to" type="email" placeholder="astro-abderrahim@muse.ai"
              autocomplete="off" spellcheck="false">
     </div>
-    <p class="modal-note">Wake emails must come <b>from your own Gmail</b> so
-      Astro treats them as your instruction. Gmail needs 2-Step Verification
-      plus an <b>App Password</b> (Google Account → Security → 2-Step
-      Verification → App passwords) — your normal password will not work.
-      The app password is stored only in DevSquad's database on this PC and
-      is never shown again. Sending goes through the proxy above when it is on.</p>
     <div id="settings-smtp-result" class="settings-result hidden" role="status"></div>
 
     <div id="settings-test-result" class="settings-result hidden" role="status"></div>

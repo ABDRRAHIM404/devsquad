@@ -291,14 +291,27 @@ document.addEventListener("keydown", (event) => {
 });
 
 // ------------------------------------------------------------- settings
-// Outbound proxy for API agents (EveryProxy on the phone at home).
-// The dialog is outside every polled list, so polling never touches
-// it while it is open.
+// Outbound proxy + wake email transport. Gmail API (HTTPS 443) is
+// recommended because EveryProxy/carrier blocks SMTP ports at
+// home; SMTP remains a fallback. The dialog is outside every
+// polled list, so polling never touches it while it is open.
 function settingsValues() {
   return {
     enabled: $("settings-proxy-enabled").checked,
     host: $("settings-proxy-host").value.trim(),
     port: Number($("settings-proxy-port").value) || 8080,
+  };
+}
+
+function wakeTransport() {
+  return document.querySelector('input[name="wake-transport"]:checked')?.value || "gmail_api";
+}
+
+function gmailValues() {
+  return {
+    client_id: $("settings-gmail-client-id").value.trim(),
+    client_secret: $("settings-gmail-client-secret").value.trim(),
+    from: $("settings-gmail-from").value.trim(),
   };
 }
 
@@ -326,27 +339,66 @@ function showSettingsResult(text, ok) {
   box.classList.toggle("bad", !ok);
 }
 
+function syncWakeTransportFields() {
+  const gmail = wakeTransport() === "gmail_api";
+  $("settings-gmail-fields").classList.toggle("hidden", !gmail);
+  $("settings-smtp-fields").classList.toggle("hidden", gmail);
+}
+
+function renderGmailStatus(gmail = {}) {
+  const status = $("settings-gmail-status");
+  const connected = !!gmail.connected;
+  status.classList.toggle("connected", connected);
+  status.textContent = connected
+    ? `✅ Connected${gmail.connected_email ? ` as ${gmail.connected_email}` : ""} — wake email ready`
+    : "Not connected — add Client ID/Secret and press Connect Gmail";
+  $("settings-gmail-disconnect").classList.toggle("hidden", !connected);
+  $("settings-gmail-connect").textContent = connected ? "Reconnect Gmail" : "Connect Gmail";
+}
+
+function fillSettings(settings) {
+  $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
+  $("settings-proxy-host").value = settings.proxy.host || "";
+  $("settings-proxy-port").value = settings.proxy.port || 8080;
+  const transport = settings.wake_transport || "gmail_api";
+  for (const radio of document.querySelectorAll('input[name="wake-transport"]')) {
+    radio.checked = radio.value === transport;
+  }
+  syncWakeTransportFields();
+  const gmail = settings.gmail || {};
+  $("settings-gmail-client-id").value = gmail.client_id || "";
+  $("settings-gmail-client-secret").value = "";
+  $("settings-gmail-client-secret").placeholder = gmail.has_client_secret
+    ? "Saved client secret — leave blank to keep it"
+    : "Client secret";
+  $("settings-gmail-from").value = gmail.from || gmail.connected_email || "";
+  if (gmail.redirect_uri) $("settings-gmail-redirect").value = gmail.redirect_uri;
+  renderGmailStatus(gmail);
+  const smtp = settings.smtp || {};
+  $("settings-smtp-host").value = smtp.host || "smtp.gmail.com";
+  $("settings-smtp-port").value = smtp.port || 587;
+  $("settings-smtp-username").value = smtp.username || "";
+  $("settings-smtp-password").value = "";
+  $("settings-smtp-password").placeholder = smtp.has_password
+    ? "Saved app password — leave blank to keep it"
+    : "16-letter app password";
+}
+
 function closeSettings() {
   $("settings-dialog").classList.add("hidden");
-  $("settings-smtp-password").value = ""; // never keep it in the DOM
+  $("settings-smtp-password").value = ""; // never keep secrets in the DOM
+  $("settings-gmail-client-secret").value = "";
+}
+
+for (const radio of document.querySelectorAll('input[name="wake-transport"]')) {
+  radio.onchange = syncWakeTransportFields;
 }
 
 $("open-settings").onclick = async () => {
   $("settings-test-result").classList.add("hidden");
   $("settings-smtp-result").classList.add("hidden");
   try {
-    const settings = await api("/api/settings");
-    $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
-    $("settings-proxy-host").value = settings.proxy.host || "";
-    $("settings-proxy-port").value = settings.proxy.port || 8080;
-    const smtp = settings.smtp || {};
-    $("settings-smtp-host").value = smtp.host || "smtp.gmail.com";
-    $("settings-smtp-port").value = smtp.port || 587;
-    $("settings-smtp-username").value = smtp.username || "";
-    $("settings-smtp-password").value = "";
-    $("settings-smtp-password").placeholder = smtp.has_password
-      ? "Saved app password — leave blank to keep it"
-      : "16-letter app password";
+    fillSettings(await api("/api/settings"));
   } catch (error) {
     showToast(`Could not load settings: ${error.message}`);
     return;
@@ -370,7 +422,6 @@ $("settings-test").onclick = async () => {
   button.disabled = true;
   showSettingsResult("Testing…", true);
   try {
-    // Test what is typed right now, saved or not, on or off.
     const result = await api("/api/settings/proxy/test", {
       method: "POST",
       body: JSON.stringify(settingsValues()),
@@ -386,14 +437,54 @@ $("settings-test").onclick = async () => {
   }
 };
 
+$("settings-gmail-connect").onclick = async () => {
+  const button = $("settings-gmail-connect");
+  button.disabled = true;
+  showSmtpResult("Opening Google sign-in…", true);
+  try {
+    const result = await api("/api/settings/gmail/connect", {
+      method: "POST",
+      body: JSON.stringify({ gmail: gmailValues(), proxy: settingsValues() }),
+    });
+    $("settings-gmail-client-secret").value = "";
+    window.open(result.auth_url, "_blank", "noopener");
+    showSmtpResult(
+      "Approve in the Google tab, then reopen Settings here to see Connected and send a test email.",
+      true,
+    );
+  } catch (error) {
+    showSmtpResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$("settings-gmail-disconnect").onclick = async () => {
+  const button = $("settings-gmail-disconnect");
+  button.disabled = true;
+  try {
+    fillSettings(await api("/api/settings/gmail/disconnect", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }));
+    showSmtpResult("Gmail disconnected. Wake email will not send until you reconnect.", true);
+  } catch (error) {
+    showSmtpResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
 $("settings-smtp-test").onclick = async () => {
   const button = $("settings-smtp-test");
   button.disabled = true;
   showSmtpResult("Sending…", true);
   try {
-    const result = await api("/api/settings/smtp/test", {
+    const result = await api("/api/settings/wake/test", {
       method: "POST",
       body: JSON.stringify({
+        wake_transport: wakeTransport(),
+        gmail: gmailValues(),
         smtp: smtpValues(),
         proxy: settingsValues(),
         to: $("settings-smtp-test-to").value.trim(),
@@ -414,10 +505,18 @@ $("settings-form").onsubmit = async (event) => {
   try {
     const settings = await api("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ proxy: settingsValues(), smtp: smtpValues() }),
+      body: JSON.stringify({
+        proxy: settingsValues(),
+        wake_transport: wakeTransport(),
+        gmail: gmailValues(),
+        smtp: smtpValues(),
+      }),
     });
     closeSettings();
-    showToast(settings.smtp?.configured
+    const ready = settings.wake_transport === "gmail_api"
+      ? settings.gmail?.connected
+      : settings.smtp?.configured;
+    showToast(ready
       ? "Settings saved — wake email ready 🔔"
       : settings.proxy.enabled
         ? `Proxy on: ${settings.proxy_url}`

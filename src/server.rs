@@ -10,6 +10,7 @@ use crate::{assistant, db, mcp, proxy, wake};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -19,7 +20,14 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 const STYLE_CSS: &str = include_str!("../static/style.css");
 const APP_JS: &str = include_str!("../static/app.js");
 
+static ADMIN_PORT: AtomicU16 = AtomicU16::new(8787);
+
+pub fn admin_port() -> u16 {
+    ADMIN_PORT.load(Ordering::Relaxed)
+}
+
 pub fn serve(db: SharedDb, port: u16) -> Result<(), String> {
+    ADMIN_PORT.store(port, Ordering::Relaxed);
     let address = format!("127.0.0.1:{port}");
     let server = Server::http(&address)
         .map_err(|e| format!("could not start server on {address}: {e}"))?;
@@ -52,7 +60,7 @@ pub fn serve(db: SharedDb, port: u16) -> Result<(), String> {
 fn handle_request(db: &SharedDb, mut request: Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
-    let (path, _query) = match url.split_once('?') {
+    let (path, query) = match url.split_once('?') {
         Some((path, query)) => (path.to_string(), query.to_string()),
         None => (url.clone(), String::new()),
     };
@@ -74,6 +82,7 @@ fn handle_request(db: &SharedDb, mut request: Request) {
         db,
         &method,
         &segments,
+        &query,
         &json_body,
         auth_token.as_deref(),
     );
@@ -105,12 +114,58 @@ fn parse_id(segment: &str) -> Option<i64> {
 /// Settings as the admin UI sees them: proxy config + effective
 /// proxy URL, and wake-email SMTP config with the app password
 /// masked out (has_password only, never the value).
-fn settings_json(config: &proxy::ProxyConfig, smtp: &wake::SmtpConfig) -> Value {
+fn settings_json(config: &proxy::ProxyConfig, email: &wake::WakeEmailConfig) -> Value {
+    let mut gmail = email.gmail.to_json();
+    gmail["redirect_uri"] = json!(wake::gmail_redirect_uri(admin_port()));
     json!({
         "proxy": config.to_json(),
         "proxy_url": config.proxy_url(),
-        "smtp": smtp.to_json(),
+        "wake_transport": email.transport.as_str(),
+        "gmail": gmail,
+        "smtp": email.smtp.to_json(),
     })
+}
+
+/// Read Gmail API config from a request body (`{"gmail": {...}}`).
+/// Blank secret means "keep stored"; refresh token is never
+/// accepted from or returned to the browser.
+fn gmail_config_from_body(
+    body: &Value,
+    fallback: &wake::GmailConfig,
+) -> Result<wake::GmailConfig, String> {
+    let source = body.get("gmail").unwrap_or(body);
+    let text = |key: &str, fallback: &str| -> Result<String, String> {
+        match source.get(key) {
+            Some(Value::String(value)) => Ok(value.clone()),
+            Some(_) => Err(format!("gmail {key} must be text")),
+            None => Ok(fallback.to_string()),
+        }
+    };
+    Ok(wake::GmailConfig {
+        client_id: text("client_id", &fallback.client_id)?,
+        client_secret: text("client_secret", "")?,
+        refresh_token: String::new(),
+        from: text("from", &fallback.from)?,
+        connected_email: fallback.connected_email.clone(),
+        endpoints: fallback.endpoints.clone(),
+    })
+}
+
+fn query_params(query: &str) -> std::collections::HashMap<String, String> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            Some((wake::percent_decode(key), wake::percent_decode(value)))
+        })
+        .collect()
+}
+
+fn html_page(title: &str, body: &str) -> String {
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">         <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">         <title>{title}</title></head>         <body style=\"font-family:system-ui;background:#17122b;color:#f4f1ff;         display:grid;place-items:center;min-height:100vh;margin:0\">         <main style=\"max-width:520px;padding:32px;line-height:1.55\">         <h1>{title}</h1><p>{body}</p></main></body></html>"
+    )
 }
 
 /// Read an SMTP config from a request body (`{"smtp": {...}}` or
@@ -175,6 +230,7 @@ fn route(
     db: &SharedDb,
     method: &Method,
     segments: &[&str],
+    query: &str,
     body: &Value,
     auth_token: Option<&str>,
 ) -> (u16, &'static str, String) {
@@ -266,51 +322,80 @@ fn route(
     }
 
 
-    // Wake-email test (admin only): send a real test mail to a
-    // typed address using typed-or-saved SMTP settings (blank
-    // password = stored one). Runs before the request lock: SMTP
-    // can take seconds. The password is never echoed back.
-    if matches!(method, Method::Post) && segments == ["api", "settings", "smtp", "test"] {
-        let (mut smtp, proxy) = {
+    // Wake-email test (admin only): send a real test mail through
+    // the selected transport. Typed proxy values win so testing
+    // before saving works; Gmail uses the saved connection (OAuth
+    // cannot be typed), SMTP uses typed-or-saved fields. Secrets
+    // are never echoed back. `/smtp/test` is kept as a legacy
+    // alias that forces SMTP.
+    if matches!(method, Method::Post)
+        && (segments == ["api", "settings", "wake", "test"]
+            || segments == ["api", "settings", "smtp", "test"])
+    {
+        let force_smtp = segments[2] == "smtp";
+        let (email_config, proxy) = {
             let conn = match db.lock() {
                 Ok(conn) => conn,
                 Err(_) => return json_err(500, "database lock poisoned"),
             };
-            let saved = match db::get_smtp_config(&conn) {
+            let mut email_config = match db::get_wake_email_config(&conn) {
                 Ok(config) => config,
                 Err(e) => return json_err(500, &e),
             };
-            let typed = match smtp_config_from_body(body, &saved) {
-                Ok(config) => config,
-                Err(e) => return json_err(400, &e),
-            };
-            let mut smtp = match typed.validated() {
-                Ok(config) => config,
-                Err(e) => return json_err(400, &e),
-            };
-            if smtp.password.is_empty() {
-                smtp.password = saved.password;
+            if force_smtp {
+                email_config.transport = wake::WakeTransport::Smtp;
+            } else if let Some(transport) = body.get("wake_transport").and_then(Value::as_str) {
+                match wake::WakeTransport::parse(transport) {
+                    Ok(transport) => email_config.transport = transport,
+                    Err(e) => return json_err(400, &e),
+                }
+            }
+            if body.get("smtp").is_some() {
+                let saved = email_config.smtp.clone();
+                let typed = match smtp_config_from_body(body, &saved) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(400, &e),
+                };
+                let mut smtp = match typed.validated() {
+                    Ok(config) => config,
+                    Err(e) => return json_err(400, &e),
+                };
+                if smtp.password.is_empty() {
+                    smtp.password = saved.password;
+                }
+                email_config.smtp = smtp;
+            }
+            if body.get("gmail").is_some() {
+                // Typed From address can be tested before saving;
+                // client/refresh stay the saved connection.
+                if let Some(from) = body["gmail"].get("from").and_then(Value::as_str) {
+                    email_config.gmail.from = from.trim().to_string();
+                    if let Err(e) = email_config.gmail.clone().validated() {
+                        return json_err(400, &e);
+                    }
+                }
             }
             let saved_proxy = db::get_proxy_config(&conn).unwrap_or_default();
-            // Typed proxy values win, so testing before saving works.
-            let proxy = proxy_config_from_body(body, &saved_proxy)
-                .unwrap_or(saved_proxy);
-            (smtp, proxy)
+            let proxy = proxy_config_from_body(body, &saved_proxy).unwrap_or(saved_proxy);
+            (email_config, proxy)
         };
         let to = body.get("to").and_then(Value::as_str).unwrap_or("");
         let to = match db::validate_email(to) {
             Ok(to) => to,
             Err(e) => return json_err(400, &format!("test address: {e}")),
         };
-        if !smtp.is_configured() {
+        if !email_config.is_configured() {
+            let error = match email_config.transport {
+                wake::WakeTransport::GmailApi => wake::WakeError::NotConnected,
+                wake::WakeTransport::Smtp => wake::WakeError::NotConfigured,
+            };
             return json_ok(json!({
                 "ok": false,
-                "message": format!("❌ {}", wake::WakeError::NotConfigured.describe()),
+                "message": format!("❌ {}", error.describe()),
             }));
         }
-        smtp.password = smtp.password.trim().to_string();
-        return match wake::send_email(
-            &smtp,
+        return match wake::send_wake_email(
+            &email_config,
             &proxy,
             &to,
             "DevSquad wake email test",
@@ -326,6 +411,192 @@ fn route(
                 "message": format!("❌ {}", error.describe()),
             })),
         };
+    }
+
+    // Gmail API connect (admin only): save typed OAuth client
+    // fields, mint a one-time CSRF state, and hand the browser
+    // Google's authorization URL (send-only scope).
+    if matches!(method, Method::Post) && segments == ["api", "settings", "gmail", "connect"] {
+        let conn = match db.lock() {
+            Ok(conn) => conn,
+            Err(_) => return json_err(500, "database lock poisoned"),
+        };
+        if body.get("proxy").is_some() {
+            let saved = db::get_proxy_config(&conn).unwrap_or_default();
+            if let Ok(config) = proxy_config_from_body(body, &saved) {
+                if let Err(e) = db::save_proxy_config(&conn, config) {
+                    return json_err(400, &e);
+                }
+            }
+        }
+        let saved = match db::get_gmail_config(&conn) {
+            Ok(config) => config,
+            Err(e) => return json_err(500, &e),
+        };
+        let typed = match gmail_config_from_body(body, &saved) {
+            Ok(config) => config,
+            Err(e) => return json_err(400, &e),
+        };
+        let gmail = match db::save_gmail_config(&conn, typed) {
+            Ok(config) => config,
+            Err(e) => return json_err(400, &e),
+        };
+        if !gmail.has_client() {
+            return json_err(
+                400,
+                "enter the OAuth Client ID and Client Secret first (see the steps in Settings)",
+            );
+        }
+        if let Err(e) = db::save_wake_transport(&conn, wake::WakeTransport::GmailApi) {
+            return json_err(500, &e);
+        }
+        let state = db::random_hex(32);
+        if let Err(e) = db::save_gmail_oauth_state(&conn, &state, admin_port()) {
+            return json_err(500, &e);
+        }
+        let redirect_uri = wake::gmail_redirect_uri(admin_port());
+        return json_ok(json!({
+            "ok": true,
+            "auth_url": wake::gmail_authorization_url(&gmail, &redirect_uri, &state),
+            "redirect_uri": redirect_uri,
+        }));
+    }
+
+    // Gmail disconnect (admin only): forget refresh token + state.
+    if matches!(method, Method::Post)
+        && segments == ["api", "settings", "gmail", "disconnect"]
+    {
+        let conn = match db.lock() {
+            Ok(conn) => conn,
+            Err(_) => return json_err(500, "database lock poisoned"),
+        };
+        return match db::disconnect_gmail(&conn) {
+            Ok(gmail) => {
+                let email = match db::get_wake_email_config(&conn) {
+                    Ok(mut config) => {
+                        config.gmail = gmail;
+                        config
+                    }
+                    Err(e) => return json_err(500, &e),
+                };
+                let proxy = db::get_proxy_config(&conn).unwrap_or_default();
+                json_ok(settings_json(&proxy, &email))
+            }
+            Err(e) => json_err(500, &e),
+        };
+    }
+
+    // OAuth callback (admin port only; the portal has no such
+    // route). Google redirects the browser here with code+state.
+    if matches!(method, Method::Get) && segments == ["oauth", "gmail", "callback"] {
+        let params = query_params(query);
+        if params.contains_key("error") {
+            return (
+                400,
+                "text/html; charset=utf-8",
+                html_page(
+                    "Gmail not connected",
+                    "Google reported that access was not granted. Close this tab, \
+                     return to DevSquad Settings, and press Connect Gmail to try again.",
+                ),
+            );
+        }
+        let code = params.get("code").cloned().unwrap_or_default();
+        let state = params.get("state").cloned().unwrap_or_default();
+        let (gmail, proxy, redirect_uri) = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            let port = match db::take_gmail_oauth_state(&conn, &state) {
+                Ok(Some(port)) => port,
+                Ok(None) => {
+                    return (
+                        400,
+                        "text/html; charset=utf-8",
+                        html_page(
+                            "Gmail not connected",
+                            "This connect link expired or was already used. Close this tab, \
+                             return to DevSquad Settings, and press Connect Gmail again.",
+                        ),
+                    )
+                }
+                Err(e) => return json_err(500, &e),
+            };
+            let gmail = match db::get_gmail_config(&conn) {
+                Ok(config) => config,
+                Err(e) => return json_err(500, &e),
+            };
+            let proxy = db::get_proxy_config(&conn).unwrap_or_default();
+            (gmail, proxy, wake::gmail_redirect_uri(port))
+        };
+        if code.is_empty() {
+            return (
+                400,
+                "text/html; charset=utf-8",
+                html_page(
+                    "Gmail not connected",
+                    "Google did not return an authorization code. Close this tab and try Connect Gmail again.",
+                ),
+            );
+        }
+        // Exchange through the Settings proxy (HTTPS 443 road).
+        let tokens = match wake::exchange_gmail_code(&gmail, &proxy, &code, &redirect_uri) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                return (
+                    400,
+                    "text/html; charset=utf-8",
+                    html_page(
+                        "Gmail not connected",
+                        &format!(
+                            "{} Close this tab, check Settings, and press Connect Gmail again.",
+                            error.describe()
+                        ),
+                    ),
+                )
+            }
+        };
+        let Some(refresh_token) = tokens.refresh_token else {
+            return (
+                400,
+                "text/html; charset=utf-8",
+                html_page(
+                    "Gmail not connected",
+                    "Google did not return a refresh token. Remove DevSquad from your \
+                     Google Account third-party access, then press Connect Gmail again \
+                     so Google asks for consent fresh.",
+                ),
+            );
+        };
+        let connected_email =
+            wake::fetch_gmail_profile(&gmail, &proxy, &tokens.access_token);
+        let conn = match db.lock() {
+            Ok(conn) => conn,
+            Err(_) => return json_err(500, "database lock poisoned"),
+        };
+        if let Err(e) =
+            db::save_gmail_connection(&conn, &refresh_token, connected_email.as_deref())
+        {
+            return json_err(500, &e);
+        }
+        let _ = db::save_wake_transport(&conn, wake::WakeTransport::GmailApi);
+        wake::clear_gmail_access_token_cache();
+        let who = connected_email
+            .as_deref()
+            .map(|email| format!(" as {email}"))
+            .unwrap_or_default();
+        return (
+            200,
+            "text/html; charset=utf-8",
+            html_page(
+                "✅ Gmail connected",
+                &format!(
+                    "DevSquad can now send wake email{who} through the Gmail API. \
+                     Close this tab, return to DevSquad Settings, and send a test email."
+                ),
+            ),
+        );
     }
 
     // 🔔 Wake up (admin only): literally send the request to the
@@ -612,8 +883,8 @@ fn route(
         // has no settings routes (404) and MCP has no settings tool.
         // First setting: the outbound proxy future API agents use.
         (Method::Get, ["api", "settings"]) => {
-            match (db::get_proxy_config(&conn), db::get_smtp_config(&conn)) {
-                (Ok(config), Ok(smtp)) => json_ok(settings_json(&config, &smtp)),
+            match (db::get_proxy_config(&conn), db::get_wake_email_config(&conn)) {
+                (Ok(config), Ok(email)) => json_ok(settings_json(&config, &email)),
                 (Err(e), _) | (_, Err(e)) => json_err(500, &e),
             }
         }
@@ -630,9 +901,31 @@ fn route(
                 Ok(config) => config,
                 Err(e) => return json_err(400, &e),
             };
-            // SMTP section is optional in the body (older clients
-            // send proxy only); blank password keeps the stored one.
-            let smtp = if body.get("smtp").is_some() {
+            if let Some(transport) = body.get("wake_transport").and_then(Value::as_str) {
+                let transport = match wake::WakeTransport::parse(transport) {
+                    Ok(transport) => transport,
+                    Err(e) => return json_err(400, &e),
+                };
+                if let Err(e) = db::save_wake_transport(&conn, transport) {
+                    return json_err(500, &e);
+                }
+            }
+            // Gmail/SMTP sections are optional (older clients send
+            // proxy only); blank secrets keep the stored ones.
+            if body.get("gmail").is_some() {
+                let saved_gmail = match db::get_gmail_config(&conn) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(500, &e),
+                };
+                let typed = match gmail_config_from_body(body, &saved_gmail) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(400, &e),
+                };
+                if let Err(e) = db::save_gmail_config(&conn, typed) {
+                    return json_err(400, &e);
+                }
+            }
+            if body.get("smtp").is_some() {
                 let saved_smtp = match db::get_smtp_config(&conn) {
                     Ok(config) => config,
                     Err(e) => return json_err(500, &e),
@@ -641,17 +934,14 @@ fn route(
                     Ok(config) => config,
                     Err(e) => return json_err(400, &e),
                 };
-                match db::save_smtp_config(&conn, typed) {
-                    Ok(config) => config,
-                    Err(e) => return json_err(400, &e),
+                if let Err(e) = db::save_smtp_config(&conn, typed) {
+                    return json_err(400, &e);
                 }
-            } else {
-                match db::get_smtp_config(&conn) {
-                    Ok(config) => config,
-                    Err(e) => return json_err(500, &e),
-                }
-            };
-            json_ok(settings_json(&config, &smtp))
+            }
+            match db::get_wake_email_config(&conn) {
+                Ok(email) => json_ok(settings_json(&config, &email)),
+                Err(e) => json_err(500, &e),
+            }
         }
 
         _ => json_err(404, "not found"),

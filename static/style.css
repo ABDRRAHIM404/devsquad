@@ -900,3 +900,32 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   max-height: calc(100dvh - 40px);
   overflow-y: auto;
 }
+
+/* Wake email transport (v0.5.1): Gmail API recommended, SMTP fallback */
+.wake-transport-row { display: flex; gap: 10px; margin: 0 0 14px; }
+.wake-transport {
+  flex: 1; display: flex; gap: 9px; align-items: flex-start; cursor: pointer;
+  border: 1px solid rgba(255,255,255,0.24); border-radius: 14px; padding: 11px 12px;
+  background: rgba(255,255,255,0.07);
+}
+.wake-transport:has(input:checked) {
+  border-color: rgba(196,181,253,0.85); background: rgba(139,92,246,0.20);
+}
+.wake-transport input { margin-top: 3px; accent-color: #8b5cf6; }
+.wake-transport b { color: #fff; font-size: 14.5px; display: block; }
+.wake-transport small { color: rgba(226,232,255,0.68); font-size: 12px; line-height: 1.4; display: block; margin-top: 2px; }
+.settings-steps { margin: 8px 0 12px; padding-left: 22px; font-size: 13.5px; line-height: 1.55; opacity: 0.94; }
+.settings-steps li { margin: 3px 0; }
+.settings-status {
+  margin: 10px 0; padding: 10px 13px; border-radius: 13px; font-size: 14px;
+  border: 1px solid rgba(255,255,255,0.24); background: rgba(255,255,255,0.08); color: #eef1ff;
+}
+.settings-status.connected { border-color: rgba(134,239,172,0.5); background: rgba(34,197,94,0.16); color: #bbf7d0; }
+.settings-inline-actions { display: flex; gap: 9px; margin: 0 0 12px; }
+.settings-inline-actions button {
+  border: 1px solid rgba(255,255,255,0.3); border-radius: 14px; padding: 10px 16px;
+  cursor: pointer; font-size: 14px; font-weight: 650; background: rgba(255,255,255,0.12); color: #fff;
+}
+.settings-inline-actions button:hover { background: rgba(255,255,255,0.22); }
+#settings-gmail-connect { background: linear-gradient(135deg, #8b5cf6, #2563eb); }
+@media (max-width: 560px) { .wake-transport-row { flex-direction: column; } }

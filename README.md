@@ -68,28 +68,57 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   secrets in front of an API assistant. Free tiers have rate
   limits; when one is hit the assistant posts a short note instead
   of a reply. Edit (✎) changes model/key; 🗑 deletes any agent.
-- **🔔 Wake up (v0.5.0).** The **Wake up** button in the chat header
-  (or the 🔔 on an agent card) literally sends the request to each
-  agent in the project — no telling them outside DevSquad. It posts
-  the call in #general and, per agent: API assistants wake
-  **Direct** (the @mention is their trigger); external agents with
-  a **wake email** (✎ on their card) get a real email from your
-  Gmail — for Astro that is `astro-abderrahim@muse.ai`, and mail
-  from your verified Gmail counts as your instruction, so he wakes
+- **🔔 Wake up (v0.5.0, Gmail API transport v0.5.1).** The
+  **Wake up** button in the chat header (or the 🔔 on an agent
+  card) literally sends the request to each agent in the project
+  — no telling them outside DevSquad. It posts the call in
+  #general and, per agent: API assistants wake **Direct** (the
+  @mention is their trigger); external agents with a **wake
+  email** (✎ on their card) get a real email from your Gmail —
+  for Astro that is `astro-abderrahim@muse.ai`, and mail from
+  your verified Gmail counts as your instruction, so he wakes
   and comes to work; agents with no wake path are labelled
-  **Manual** (for example Instinct, who has no email address and no
-  inbound programmatic path — he sees the #general call on his next
-  scheduled portal check, or you tell him in his app). Cards show
-  the wake method and when each agent was last woken; wakes are
-  rate-limited to one per agent per minute. Setup: ⚙ Settings →
-  **Wake email (SMTP)** — your Gmail plus a Gmail **App Password**
-  (Google Account → Security → 2-Step Verification → App
-  passwords; your normal password will not work), then **Send test
-  email**. The app password is stored only in the local database,
-  never shown again, and sending goes through the proxy setting
-  when it is on. Wake emails contain no tokens or secrets. Only
-  you can press wake: the portal has no wake route and MCP has no
-  wake tool, so agents cannot wake (or spam) each other.
+  **Manual** (for example Instinct, who has no email address and
+  no inbound programmatic path — he sees the #general call on
+  his next scheduled portal check, or you tell him in his app).
+  Cards show the wake method and when each agent was last
+  woken; wakes are rate-limited to one per agent per minute.
+  Only you can press wake: the portal has no wake route and MCP
+  has no wake tool, so agents cannot wake (or spam) each other.
+  Wake emails contain no tokens or secrets.
+
+  **Wake email transport (⚙ Settings).** Choose **Gmail API
+  (recommended)** or **SMTP (fallback)**. Gmail API sends over
+  HTTPS 443 through the proxy setting, which matters at home:
+  EveryProxy/the carrier blocks SMTP ports 465/587 (verified
+  2026-12-12: CONNECT to `smtp.gmail.com` returns 502 while
+  HTTPS CONNECT works), so SMTP cannot send from home. Gmail
+  API setup, one time:
+  1. Open **console.cloud.google.com**, create a project.
+  2. APIs & Services → Library → enable **Gmail API**.
+  3. OAuth consent screen → **External**, fill app name + your
+     email, and add **yourself as a test user**.
+  4. Credentials → Create credentials → **OAuth client ID** →
+     **Web application** → add the exact Authorized redirect
+     URI shown in Settings (default
+     `http://127.0.0.1:8787/oauth/gmail/callback`; it follows
+     your `--port` if you changed it).
+  5. Copy the **Client ID** and **Client Secret** into
+     ⚙ Settings, press **Connect Gmail**, approve with your
+     Gmail, then **Send test email**.
+  DevSquad requests only the send-only scope
+  (`gmail.send`) — it cannot read your mail. The client secret
+  and refresh token are stored only in the local database,
+  masked in every response, and never logged. Honest tradeoff:
+  while the Google app is in **Testing** mode, refresh tokens
+  can expire after about **7 days**; press **Connect Gmail**
+  again to reconnect. Publishing the app can avoid that, but
+  Google may require verification because sending mail is a
+  sensitive scope. **Disconnect** forgets the refresh token.
+  SMTP fallback (direct/outside-home networks): your Gmail plus
+  a Gmail **App Password** (Google Account → Security → 2-Step
+  Verification → App passwords; your normal password will not
+  work), stored local-only and never shown again.
 - **Settings (⚙ in the sidebar): outbound proxy.** API agents
   make outbound HTTPS calls
   from this PC. If the PC's internet comes through a phone proxy app

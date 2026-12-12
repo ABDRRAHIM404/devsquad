@@ -4,8 +4,13 @@
 //! - API assistants are woken directly: the wake message @mentions
 //!   them in #general, which is exactly their trigger.
 //! - External agents with a wake email address are woken by
-//!   email: DevSquad sends from Abderrahim's own Gmail (SMTP +
-//!   App Password) to that address. Astro's mailbox
+//!   email: DevSquad sends from Abderrahim's own Gmail to that
+//!   address. The recommended transport is the Gmail API over
+//!   HTTPS 443 (OAuth, send-only scope), because EveryProxy /
+//!   the carrier blocks SMTP ports 465/587 at home (verified
+//!   2026-12-12: CONNECT to smtp.gmail.com = 502, while HTTPS
+//!   CONNECT works). SMTP + App Password remains a fallback for
+//!   direct networks. Astro's mailbox
 //!   (astro-abderrahim@muse.ai) treats mail from his verified
 //!   Gmail as his instruction, so the button literally wakes him,
 //!   zero idle polling tokens.
@@ -15,7 +20,8 @@
 //!   they see it on their next check, or Abderrahim tells them
 //!   outside. The UI says so honestly instead of pretending.
 //!
-//! The SMTP client here is deliberately minimal: optional HTTP
+//! The Gmail API client and the fallback SMTP client here are
+//! deliberately minimal. SMTP uses optional HTTP
 //! CONNECT through the Settings proxy (EveryProxy), STARTTLS
 //! (rustls, same stack ureq already pulls in), AUTH LOGIN, one
 //! plain-text message. The app password lives only in the local
@@ -29,7 +35,7 @@ use crate::server::SharedDb;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Minimum gap between wake emails (or API wakes) for one agent.
@@ -125,6 +131,185 @@ impl SmtpConfig {
     }
 }
 
+
+/// Which road wake email takes. Gmail API is the default for new
+/// installs: it runs over HTTPS 443, the one port EveryProxy
+/// reliably tunnels. SMTP stays for direct/outside-home networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeTransport {
+    GmailApi,
+    Smtp,
+}
+
+impl WakeTransport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WakeTransport::GmailApi => "gmail_api",
+            WakeTransport::Smtp => "smtp",
+        }
+    }
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "gmail_api" | "gmail" => Ok(WakeTransport::GmailApi),
+            "smtp" => Ok(WakeTransport::Smtp),
+            _ => Err("wake email transport must be gmail_api or smtp".into()),
+        }
+    }
+}
+
+/// Google endpoints. Production values are fixed; environment
+/// overrides exist only for local mock testing and are restricted
+/// to loopback or Google hosts so a stray env var cannot redirect
+/// OAuth secrets to a third party.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmailEndpoints {
+    pub auth_url: String,
+    pub token_url: String,
+    pub api_base: String,
+}
+
+impl Default for GmailEndpoints {
+    fn default() -> Self {
+        GmailEndpoints {
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+            api_base: "https://gmail.googleapis.com".into(),
+        }
+    }
+}
+
+fn endpoint_override(name: &str, fallback: &str) -> String {
+    let Ok(value) = std::env::var(name) else {
+        return fallback.to_string();
+    };
+    let value = value.trim().trim_end_matches('/').to_string();
+    let allowed = value.starts_with("http://127.0.0.1")
+        || value.starts_with("http://localhost")
+        || value.starts_with("https://accounts.google.com")
+        || value.starts_with("https://oauth2.googleapis.com")
+        || value.starts_with("https://gmail.googleapis.com");
+    if allowed && !value.contains(char::is_whitespace) {
+        value
+    } else {
+        fallback.to_string()
+    }
+}
+
+impl GmailEndpoints {
+    pub fn from_env() -> Self {
+        let defaults = GmailEndpoints::default();
+        GmailEndpoints {
+            auth_url: endpoint_override("DEVSQUAD_GMAIL_AUTH_URL", &defaults.auth_url),
+            token_url: endpoint_override("DEVSQUAD_GMAIL_TOKEN_URL", &defaults.token_url),
+            api_base: endpoint_override("DEVSQUAD_GMAIL_API_BASE", &defaults.api_base),
+        }
+    }
+}
+
+/// Gmail API OAuth settings. `client_secret` and `refresh_token`
+/// are internal only and never serialised (see `to_json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmailConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+    /// The Gmail address mail is sent from / connected as. The
+    /// gmail.send scope may not allow reading the profile, so the
+    /// user can type this; Gmail itself sets the real From.
+    pub from: String,
+    pub connected_email: String,
+    pub endpoints: GmailEndpoints,
+}
+
+impl Default for GmailConfig {
+    fn default() -> Self {
+        GmailConfig {
+            client_id: String::new(),
+            client_secret: String::new(),
+            refresh_token: String::new(),
+            from: String::new(),
+            connected_email: String::new(),
+            endpoints: GmailEndpoints::from_env(),
+        }
+    }
+}
+
+impl GmailConfig {
+    pub fn is_connected(&self) -> bool {
+        !self.client_id.trim().is_empty()
+            && !self.client_secret.is_empty()
+            && !self.refresh_token.is_empty()
+    }
+    pub fn has_client(&self) -> bool {
+        !self.client_id.trim().is_empty() && !self.client_secret.is_empty()
+    }
+    pub fn effective_from(&self) -> String {
+        if !self.connected_email.trim().is_empty() {
+            self.connected_email.trim().to_string()
+        } else {
+            self.from.trim().to_string()
+        }
+    }
+    pub fn validated(mut self) -> Result<Self, String> {
+        self.client_id = self.client_id.trim().to_string();
+        self.client_secret = self.client_secret.trim().to_string();
+        self.from = self.from.trim().to_string();
+        self.connected_email = self.connected_email.trim().to_string();
+        if self.client_id.chars().any(char::is_whitespace) || self.client_id.len() > 300 {
+            return Err("OAuth Client ID looks wrong — copy it exactly from Google Cloud".into());
+        }
+        if self.client_secret.len() > 300 {
+            return Err("OAuth Client Secret looks too long".into());
+        }
+        if !self.from.is_empty() {
+            db::validate_email(&self.from).map_err(|e| format!("Gmail address: {e}"))?;
+        }
+        if !self.connected_email.is_empty() {
+            db::validate_email(&self.connected_email)
+                .map_err(|e| format!("connected Gmail address: {e}"))?;
+        }
+        Ok(self)
+    }
+    pub fn to_json(&self) -> Value {
+        json!({
+            "client_id": self.client_id,
+            "has_client_secret": !self.client_secret.is_empty(),
+            "from": self.from,
+            "connected": self.is_connected(),
+            "connected_email": self.connected_email,
+            "configured": self.is_connected(),
+        })
+    }
+}
+
+/// Everything needed to send one wake email, whichever transport
+/// the user selected in Settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeEmailConfig {
+    pub transport: WakeTransport,
+    pub smtp: SmtpConfig,
+    pub gmail: GmailConfig,
+}
+
+impl Default for WakeEmailConfig {
+    fn default() -> Self {
+        WakeEmailConfig {
+            transport: WakeTransport::GmailApi,
+            smtp: SmtpConfig::default(),
+            gmail: GmailConfig::default(),
+        }
+    }
+}
+
+impl WakeEmailConfig {
+    pub fn is_configured(&self) -> bool {
+        match self.transport {
+            WakeTransport::GmailApi => self.gmail.is_connected(),
+            WakeTransport::Smtp => self.smtp.is_configured(),
+        }
+    }
+}
+
 // -------------------------------------------------------------- errors
 
 /// Why sending failed, in user-facing categories. Never carries
@@ -137,6 +322,10 @@ pub enum WakeError {
     Auth,
     Send(u16),
     NotConfigured,
+    NotConnected,
+    GmailAuth,
+    Quota,
+    GmailSend(u16),
 }
 
 impl WakeError {
@@ -155,7 +344,19 @@ impl WakeError {
                 .into(),
             WakeError::Send(code) => format!("the SMTP server refused the mail (code {code})"),
             WakeError::NotConfigured => {
-                "wake email is not set up — add your Gmail + App Password in ⚙ Settings".into()
+                "wake email is not set up — connect Gmail API (recommended) or add SMTP in ⚙ Settings".into()
+            }
+            WakeError::NotConnected => {
+                "Gmail API is not connected — add the OAuth Client ID/Secret in ⚙ Settings and press Connect Gmail".into()
+            }
+            WakeError::GmailAuth => {
+                "Gmail authorization expired or was revoked — press Connect Gmail again in ⚙ Settings (Testing-mode refresh tokens can expire after 7 days)".into()
+            }
+            WakeError::Quota => {
+                "Gmail API quota/rate limit hit — wait a bit and try again".into()
+            }
+            WakeError::GmailSend(code) => {
+                format!("the Gmail API refused the mail (HTTP {code})")
             }
         }
     }
@@ -192,6 +393,325 @@ fn encode_header(value: &str) -> String {
         value.to_string()
     } else {
         format!("=?UTF-8?B?{}?=", base64_encode(value.as_bytes()))
+    }
+}
+
+
+pub fn base64url_encode(data: &[u8]) -> String {
+    base64_encode(data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+pub fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+pub fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// One RFC 822 plain-text message. `dot_stuff` is only for SMTP
+/// DATA; the Gmail API takes the raw message as-is.
+pub fn build_message(from: &str, to: &str, subject: &str, body: &str, dot_stuff: bool) -> String {
+    let mut message = format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: {}\r\n\
+         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n",
+        encode_header(subject)
+    );
+    for line in body.lines() {
+        if dot_stuff && line.starts_with('.') {
+            message.push('.');
+        }
+        message.push_str(line);
+        message.push_str("\r\n");
+    }
+    message
+}
+
+// ------------------------------------------------------ Gmail API client
+
+pub const GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+
+pub fn gmail_redirect_uri(admin_port: u16) -> String {
+    format!("http://127.0.0.1:{admin_port}/oauth/gmail/callback")
+}
+
+pub fn gmail_authorization_url(config: &GmailConfig, redirect_uri: &str, state: &str) -> String {
+    let params = [
+        ("client_id", config.client_id.trim()),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("scope", GMAIL_SEND_SCOPE),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
+        ("state", state),
+    ];
+    let query = params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{}?{}", config.endpoints.auth_url, query)
+}
+
+fn gmail_http_agent(proxy: &ProxyConfig) -> Result<ureq::Agent, WakeError> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout(Duration::from_secs(45));
+    if let Some(url) = proxy.proxy_url() {
+        let parsed = ureq::Proxy::new(&url).map_err(|_| WakeError::Proxy)?;
+        builder = builder.proxy(parsed);
+    }
+    Ok(builder.build())
+}
+
+fn gmail_error(error: ureq::Error, proxy_enabled: bool) -> WakeError {
+    match error {
+        ureq::Error::Status(code, response) => {
+            // Read only Google's machine-readable error code, never
+            // echo the body (it cannot contain our secrets, but the
+            // category is all the user needs).
+            let body = response.into_string().unwrap_or_default();
+            let value: Value = serde_json::from_str(&body).unwrap_or_else(|_| json!({}));
+            let google_error = value["error"].as_str().unwrap_or("");
+            let nested = value["error"]["status"].as_str().unwrap_or("");
+            if google_error == "invalid_grant" || code == 401 {
+                WakeError::GmailAuth
+            } else if code == 429
+                || nested == "RESOURCE_EXHAUSTED"
+                || body.to_lowercase().contains("quota")
+                || body.to_lowercase().contains("rate limit")
+            {
+                WakeError::Quota
+            } else if code == 403 && body.to_lowercase().contains("insufficient") {
+                WakeError::GmailAuth
+            } else {
+                WakeError::GmailSend(code)
+            }
+        }
+        ureq::Error::Transport(_) => {
+            if proxy_enabled {
+                WakeError::Proxy
+            } else {
+                WakeError::Connect
+            }
+        }
+    }
+}
+
+fn token_request(
+    config: &GmailConfig,
+    proxy: &ProxyConfig,
+    form: &[(&str, &str)],
+) -> Result<Value, WakeError> {
+    let agent = gmail_http_agent(proxy)?;
+    let response = agent
+        .post(&config.endpoints.token_url)
+        .send_form(form)
+        .map_err(|e| gmail_error(e, proxy.enabled))?;
+    response
+        .into_json::<Value>()
+        .map_err(|_| WakeError::GmailSend(0))
+}
+
+#[allow(dead_code)] // expires_in kept for callers/tests
+pub struct GmailTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: i64,
+}
+
+/// Exchange the OAuth callback code for tokens. The code, secret
+/// and returned tokens never appear in errors.
+pub fn exchange_gmail_code(
+    config: &GmailConfig,
+    proxy: &ProxyConfig,
+    code: &str,
+    redirect_uri: &str,
+) -> Result<GmailTokens, WakeError> {
+    if !config.has_client() {
+        return Err(WakeError::NotConnected);
+    }
+    let value = token_request(
+        config,
+        proxy,
+        &[
+            ("code", code),
+            ("client_id", config.client_id.trim()),
+            ("client_secret", &config.client_secret),
+            ("redirect_uri", redirect_uri),
+            ("grant_type", "authorization_code"),
+        ],
+    )?;
+    let access_token = value["access_token"].as_str().unwrap_or("").to_string();
+    if access_token.is_empty() {
+        return Err(WakeError::GmailAuth);
+    }
+    Ok(GmailTokens {
+        access_token,
+        refresh_token: value["refresh_token"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string),
+        expires_in: value["expires_in"].as_i64().unwrap_or(3600),
+    })
+}
+
+/// Best-effort profile lookup. gmail.send alone may not grant it;
+/// failure is fine, the typed From address is used instead.
+pub fn fetch_gmail_profile(
+    config: &GmailConfig,
+    proxy: &ProxyConfig,
+    access_token: &str,
+) -> Option<String> {
+    let agent = gmail_http_agent(proxy).ok()?;
+    let url = format!(
+        "{}/gmail/v1/users/me/profile",
+        config.endpoints.api_base.trim_end_matches('/')
+    );
+    let response = agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        .ok()?;
+    let value: Value = response.into_json().ok()?;
+    value["emailAddress"]
+        .as_str()
+        .and_then(|email| db::validate_email(email).ok())
+}
+
+struct CachedAccessToken {
+    fingerprint: String,
+    token: String,
+    expires_at: i64,
+}
+
+fn access_token_cache() -> &'static Mutex<Option<CachedAccessToken>> {
+    static CACHE: OnceLock<Mutex<Option<CachedAccessToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn clear_gmail_access_token_cache() {
+    if let Ok(mut cache) = access_token_cache().lock() {
+        *cache = None;
+    }
+}
+
+fn gmail_access_token(config: &GmailConfig, proxy: &ProxyConfig) -> Result<String, WakeError> {
+    if !config.is_connected() {
+        return Err(WakeError::NotConnected);
+    }
+    // Fingerprint binds the cache to this exact client + refresh
+    // token + endpoints without keeping another secret copy.
+    use sha2::{Digest, Sha256};
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "{}\n{}\n{}",
+                config.client_id, config.refresh_token, config.endpoints.token_url
+            )
+            .as_bytes()
+        )
+    );
+    if let Ok(cache) = access_token_cache().lock() {
+        if let Some(cached) = cache.as_ref() {
+            if cached.fingerprint == fingerprint && cached.expires_at > db::now() + 60 {
+                return Ok(cached.token.clone());
+            }
+        }
+    }
+    let value = token_request(
+        config,
+        proxy,
+        &[
+            ("client_id", config.client_id.trim()),
+            ("client_secret", &config.client_secret),
+            ("refresh_token", &config.refresh_token),
+            ("grant_type", "refresh_token"),
+        ],
+    )?;
+    let token = value["access_token"].as_str().unwrap_or("").to_string();
+    if token.is_empty() {
+        return Err(WakeError::GmailAuth);
+    }
+    let expires_in = value["expires_in"].as_i64().unwrap_or(3600).max(60);
+    if let Ok(mut cache) = access_token_cache().lock() {
+        *cache = Some(CachedAccessToken {
+            fingerprint,
+            token: token.clone(),
+            expires_at: db::now() + expires_in,
+        });
+    }
+    Ok(token)
+}
+
+/// Send one plain-text email through the Gmail API (HTTPS 443,
+/// through the Settings proxy when on). Mail genuinely comes from
+/// the connected Gmail account, preserving owner authority.
+pub fn send_gmail_email(
+    config: &GmailConfig,
+    proxy: &ProxyConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), WakeError> {
+    let to = db::validate_email(to).map_err(|_| WakeError::GmailSend(0))?;
+    let from = config.effective_from();
+    let from = if from.is_empty() { "me".to_string() } else { from };
+    let access_token = gmail_access_token(config, proxy)?;
+    let raw = base64url_encode(build_message(&from, &to, subject, body, false).as_bytes());
+    let agent = gmail_http_agent(proxy)?;
+    let url = format!(
+        "{}/gmail/v1/users/me/messages/send",
+        config.endpoints.api_base.trim_end_matches('/')
+    );
+    agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {access_token}"))
+        .send_json(json!({ "raw": raw }))
+        .map_err(|e| gmail_error(e, proxy.enabled))?;
+    Ok(())
+}
+
+/// Send through whichever transport Settings selected.
+pub fn send_wake_email(
+    config: &WakeEmailConfig,
+    proxy: &ProxyConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+) -> Result<(), WakeError> {
+    match config.transport {
+        WakeTransport::GmailApi => send_gmail_email(&config.gmail, proxy, to, subject, body),
+        WakeTransport::Smtp => send_email(&config.smtp, proxy, to, subject, body),
     }
 }
 
@@ -435,19 +955,7 @@ fn send_email_inner(
     if code != 354 {
         return Err(WakeError::Send(code));
     }
-    let mut message = format!(
-        "From: {from}\r\nTo: {to}\r\nSubject: {}\r\n\
-         MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n",
-        encode_header(subject)
-    );
-    for line in body.lines() {
-        // Dot-stuffing: a leading dot would end DATA early.
-        if line.starts_with('.') {
-            message.push('.');
-        }
-        message.push_str(line);
-        message.push_str("\r\n");
-    }
+    let mut message = build_message(&from, &to, subject, body, true);
     message.push_str(".\r\n");
     stream
         .write_all(message.as_bytes())
@@ -497,9 +1005,18 @@ pub fn perform_wake(
     project_id: i64,
     agent_id: Option<i64>,
 ) -> Result<Value, String> {
+    perform_wake_inner(db, project_id, agent_id, None)
+}
+
+fn perform_wake_inner(
+    db: &SharedDb,
+    project_id: i64,
+    agent_id: Option<i64>,
+    config_override: Option<WakeEmailConfig>,
+) -> Result<Value, String> {
     // Gather under the lock; send email without it (SMTP can take
     // seconds and chat polling must not stall).
-    let (project_name, general_id, targets, smtp, proxy) = {
+    let (project_name, general_id, targets, email_config, proxy) = {
         let conn = db.lock().map_err(|_| "database lock poisoned".to_string())?;
         let (project_name, _) = db::get_project(&conn, project_id)?
             .ok_or_else(|| "project not found".to_string())?;
@@ -540,9 +1057,12 @@ pub fn perform_wake(
                 None => "no agents in this project yet — add one first".into(),
             });
         }
-        let smtp = db::get_smtp_config(&conn)?;
+        let email_config = match config_override {
+            Some(config) => config,
+            None => db::get_wake_email_config(&conn)?,
+        };
         let proxy = db::get_proxy_config(&conn).unwrap_or_default();
-        (project_name, general_id, targets, smtp, proxy)
+        (project_name, general_id, targets, email_config, proxy)
     };
 
     let now = db::now();
@@ -575,15 +1095,18 @@ pub fn perform_wake(
             }));
             continue;
         }
-        if !smtp.is_configured() {
+        if !email_config.is_configured() {
             skipped.push(json!({
                 "name": target.name,
-                "reason": WakeError::NotConfigured.describe(),
+                "reason": match email_config.transport {
+                    WakeTransport::GmailApi => WakeError::NotConnected.describe(),
+                    WakeTransport::Smtp => WakeError::NotConfigured.describe(),
+                },
             }));
             continue;
         }
         let (subject, body) = wake_email_text(&project_name, &target.name);
-        match send_email(&smtp, &proxy, &target.wake_email, &subject, &body) {
+        match send_wake_email(&email_config, &proxy, &target.wake_email, &subject, &body) {
             Ok(()) => {
                 woken.push(target.name.clone());
                 emailed.push(target.name.clone());
@@ -997,4 +1520,321 @@ mod tests {
         assert!(log.contains("..hidden line"), "{log}"); // dot-stuffed
         assert!(log.contains("QUIT"), "{log}");
     }
+    /// Gmail tests share the global access-token cache; run them
+    /// one at a time so clear-cache calls cannot race.
+    fn gmail_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
+    }
+
+    fn base64url_decode(value: &str) -> String {
+        let mut padded = value.replace('-', "+").replace('_', "/");
+        while padded.len() % 4 != 0 {
+            padded.push('=');
+        }
+        let mut out = Vec::new();
+        let bytes = padded.as_bytes();
+        let val = |b: u8| -> u8 {
+            match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => 0,
+            }
+        };
+        for chunk in bytes.chunks(4) {
+            let n = ((val(chunk[0]) as u32) << 18)
+                | ((val(chunk[1]) as u32) << 12)
+                | ((val(chunk[2]) as u32) << 6)
+                | val(chunk[3]) as u32;
+            out.push((n >> 16) as u8);
+            if chunk[2] != b'=' {
+                out.push((n >> 8) as u8);
+            }
+            if chunk[3] != b'=' {
+                out.push(n as u8);
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Mock Google: token endpoint + Gmail profile/send. Records
+    /// every request (method, path, headers, body) for assertions.
+    /// Behaviour switches on the refresh token / code presented:
+    /// "bad-refresh" -> invalid_grant, "quota-refresh" -> send 429.
+    fn mock_google() -> (GmailEndpoints, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let thread_log = Arc::clone(&log);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let log = Arc::clone(&thread_log);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut request = String::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if let Some(value) = line
+                            .to_lowercase()
+                            .strip_prefix("content-length:")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                        let done = line == "\r\n";
+                        request.push_str(&line);
+                        if done {
+                            break;
+                        }
+                    }
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                    request.push_str(&String::from_utf8_lossy(&body));
+                    log.lock().unwrap().push(request.clone());
+                    let (status, payload) = if request.contains("grant_type=authorization_code") {
+                        (
+                            200,
+                            json!({
+                                "access_token": "access-from-code",
+                                "refresh_token": "refresh-123",
+                                "expires_in": 3600,
+                            })
+                            .to_string(),
+                        )
+                    } else if request.contains("refresh_token=bad-refresh") {
+                        (400, json!({ "error": "invalid_grant" }).to_string())
+                    } else if request.starts_with("POST /token") {
+                        (
+                            200,
+                            json!({ "access_token": "access-123", "expires_in": 3600 })
+                                .to_string(),
+                        )
+                    } else if request.starts_with("GET /gmail/v1/users/me/profile") {
+                        (200, json!({ "emailAddress": "abdo@example.com" }).to_string())
+                    } else if request.starts_with("POST /gmail/v1/users/me/messages/send")
+                        && request.contains("Bearer quota-access")
+                    {
+                        (429, json!({ "error": { "status": "RESOURCE_EXHAUSTED" } }).to_string())
+                    } else if request.starts_with("POST /gmail/v1/users/me/messages/send") {
+                        (200, json!({ "id": "msg-1" }).to_string())
+                    } else {
+                        (404, json!({ "error": "not found" }).to_string())
+                    };
+                    // Quota path needs its own access token: handled
+                    // by refresh_token=quota-refresh below via a
+                    // second token response shape is impossible in
+                    // one mock, so quota test seeds the cache by
+                    // using refresh token "quota-refresh" and this
+                    // branch order: token request returns access-123
+                    // unless body says quota-refresh.
+                    let (status, payload) =
+                        if request.contains("refresh_token=quota-refresh") {
+                            (
+                                200,
+                                json!({ "access_token": "quota-access", "expires_in": 3600 })
+                                    .to_string(),
+                            )
+                        } else {
+                            (status, payload)
+                        };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = writer.write_all(response.as_bytes());
+                });
+            }
+        });
+        (
+            GmailEndpoints {
+                auth_url: format!("http://127.0.0.1:{port}/auth"),
+                token_url: format!("http://127.0.0.1:{port}/token"),
+                api_base: format!("http://127.0.0.1:{port}"),
+            },
+            log,
+        )
+    }
+
+    fn gmail_test_config(endpoints: GmailEndpoints) -> GmailConfig {
+        GmailConfig {
+            client_id: "client-123.apps.googleusercontent.com".into(),
+            client_secret: "secret-xyz".into(),
+            refresh_token: "refresh-123".into(),
+            from: "abdo@example.com".into(),
+            connected_email: String::new(),
+            endpoints,
+        }
+    }
+
+    #[test]
+    fn gmail_oauth_url_scope_state_and_masking() {
+        let (endpoints, _log) = mock_google();
+        let config = gmail_test_config(endpoints);
+        let redirect = gmail_redirect_uri(8787);
+        assert_eq!(redirect, "http://127.0.0.1:8787/oauth/gmail/callback");
+        assert_eq!(
+            gmail_redirect_uri(9999),
+            "http://127.0.0.1:9999/oauth/gmail/callback"
+        );
+        let url = gmail_authorization_url(&config, &redirect, "state-abc");
+        assert!(url.contains("response_type=code"), "{url}");
+        assert!(url.contains("access_type=offline"), "{url}");
+        assert!(url.contains("prompt=consent"), "{url}");
+        assert!(url.contains("state=state-abc"), "{url}");
+        assert!(
+            url.contains(&percent_encode(GMAIL_SEND_SCOPE)),
+            "{url}"
+        );
+        assert!(!url.contains("secret-xyz"), "{url}");
+        let json = config.to_json().to_string();
+        assert!(!json.contains("secret-xyz"), "{json}");
+        assert!(!json.contains("refresh-123"), "{json}");
+        assert!(json.contains("\"connected\":true"), "{json}");
+    }
+
+    #[test]
+    fn gmail_code_exchange_profile_refresh_and_send() {
+        let _guard = gmail_test_lock();
+        clear_gmail_access_token_cache();
+        let (endpoints, log) = mock_google();
+        let config = gmail_test_config(endpoints);
+        let redirect = gmail_redirect_uri(8787);
+        let tokens = exchange_gmail_code(
+            &config,
+            &ProxyConfig::default(),
+            "code-123",
+            &redirect,
+        )
+        .unwrap();
+        assert_eq!(tokens.access_token, "access-from-code");
+        assert_eq!(tokens.refresh_token.as_deref(), Some("refresh-123"));
+        let profile =
+            fetch_gmail_profile(&config, &ProxyConfig::default(), &tokens.access_token);
+        assert_eq!(profile.as_deref(), Some("abdo@example.com"));
+
+        send_gmail_email(
+            &config,
+            &ProxyConfig::default(),
+            "astro-abderrahim@muse.ai",
+            "Wake up — check DevSquad (movocco)",
+            "Astro, wake up and check DevSquad.",
+        )
+        .unwrap();
+        // Second send reuses the cached access token: only one
+        // refresh-token request in total.
+        send_gmail_email(
+            &config,
+            &ProxyConfig::default(),
+            "astro-abderrahim@muse.ai",
+            "Wake up — check DevSquad (movocco)",
+            "Again.",
+        )
+        .unwrap();
+        let requests = log.lock().unwrap().clone();
+        let refreshes = requests
+            .iter()
+            .filter(|r| r.contains("grant_type=refresh_token"))
+            .count();
+        assert_eq!(refreshes, 1, "{requests:?}");
+        let sends: Vec<&String> = requests
+            .iter()
+            .filter(|r| r.starts_with("POST /gmail/v1/users/me/messages/send"))
+            .collect();
+        assert_eq!(sends.len(), 2);
+        assert!(sends[0].contains("Authorization: Bearer access-123"), "{}", sends[0]);
+        let body: Value =
+            serde_json::from_str(sends[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let raw = base64url_decode(body["raw"].as_str().unwrap());
+        assert!(raw.contains("From: abdo@example.com"), "{raw}");
+        assert!(raw.contains("To: astro-abderrahim@muse.ai"), "{raw}");
+        assert!(raw.contains("Subject: =?UTF-8?B?"), "{raw}");
+        assert!(raw.contains("Astro, wake up and check DevSquad."), "{raw}");
+        assert!(!raw.contains("secret-xyz") && !raw.contains("refresh-123"), "{raw}");
+    }
+
+    #[test]
+    fn gmail_invalid_grant_and_quota_categories() {
+        let _guard = gmail_test_lock();
+        clear_gmail_access_token_cache();
+        let (endpoints, _log) = mock_google();
+        let mut config = gmail_test_config(endpoints.clone());
+        config.refresh_token = "bad-refresh".into();
+        let error = send_gmail_email(
+            &config,
+            &ProxyConfig::default(),
+            "astro-abderrahim@muse.ai",
+            "Wake up",
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, WakeError::GmailAuth);
+        assert!(error.describe().contains("Connect Gmail again"));
+
+        clear_gmail_access_token_cache();
+        config.refresh_token = "quota-refresh".into();
+        let error = send_gmail_email(
+            &config,
+            &ProxyConfig::default(),
+            "astro-abderrahim@muse.ai",
+            "Wake up",
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, WakeError::Quota);
+
+        config.refresh_token.clear();
+        let error = send_gmail_email(
+            &config,
+            &ProxyConfig::default(),
+            "astro-abderrahim@muse.ai",
+            "Wake up",
+            "hello",
+        )
+        .unwrap_err();
+        assert_eq!(error, WakeError::NotConnected);
+        clear_gmail_access_token_cache();
+    }
+
+    #[test]
+    fn wake_flow_uses_gmail_api_transport() {
+        let _guard = gmail_test_lock();
+        clear_gmail_access_token_cache();
+        let (endpoints, log) = mock_google();
+        let shared = test_shared_db();
+        let project_id = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "movocco", "").unwrap();
+            let (astro, _) = db::create_agent(&conn, "Astro").unwrap();
+            db::add_agent_to_project(&conn, project_id, astro).unwrap();
+            db::set_agent_wake_email(&conn, astro, "astro-abderrahim@muse.ai").unwrap();
+            project_id
+        };
+        let config = WakeEmailConfig {
+            transport: WakeTransport::GmailApi,
+            smtp: SmtpConfig::default(),
+            gmail: gmail_test_config(endpoints),
+        };
+        let summary = perform_wake_inner(&shared, project_id, None, Some(config)).unwrap();
+        assert_eq!(summary["ok"], true, "{summary}");
+        assert_eq!(summary["emailed"], json!(["Astro"]));
+        let requests = log.lock().unwrap().clone();
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.starts_with("POST /gmail/v1/users/me/messages/send")),
+            "{requests:?}"
+        );
+        clear_gmail_access_token_cache();
+    }
+
 }

@@ -380,6 +380,136 @@ pub fn save_smtp_config(
     Ok(config)
 }
 
+
+/// Saved Gmail API wake-email config (v0.5.1). Client secret and
+/// refresh token live only in this local settings table.
+pub fn get_gmail_config(conn: &Connection) -> DbResult<crate::wake::GmailConfig> {
+    Ok(crate::wake::GmailConfig {
+        client_id: get_setting(conn, "gmail_client_id")?.unwrap_or_default(),
+        client_secret: get_setting(conn, "gmail_client_secret")?.unwrap_or_default(),
+        refresh_token: get_setting(conn, "gmail_refresh_token")?.unwrap_or_default(),
+        from: get_setting(conn, "gmail_from")?.unwrap_or_default(),
+        connected_email: get_setting(conn, "gmail_connected_email")?.unwrap_or_default(),
+        endpoints: crate::wake::GmailEndpoints::from_env(),
+    })
+}
+
+/// Validate then save Gmail config. Blank client secret keeps the
+/// stored one. Changing the Client ID clears the refresh token:
+/// it was issued to the old client and cannot work with the new
+/// one, so the UI honestly shows "not connected" until reconnect.
+pub fn save_gmail_config(
+    conn: &Connection,
+    config: crate::wake::GmailConfig,
+) -> DbResult<crate::wake::GmailConfig> {
+    let mut config = config.validated()?;
+    let saved = get_gmail_config(conn)?;
+    if config.client_secret.is_empty() {
+        config.client_secret = saved.client_secret.clone();
+    }
+    if config.refresh_token.is_empty() {
+        config.refresh_token = saved.refresh_token.clone();
+    }
+    if config.connected_email.is_empty() {
+        config.connected_email = saved.connected_email.clone();
+    }
+    if !saved.client_id.is_empty() && config.client_id != saved.client_id {
+        config.refresh_token.clear();
+        config.connected_email.clear();
+    }
+    set_setting(conn, "gmail_client_id", &config.client_id)?;
+    set_setting(conn, "gmail_client_secret", &config.client_secret)?;
+    set_setting(conn, "gmail_refresh_token", &config.refresh_token)?;
+    set_setting(conn, "gmail_from", &config.from)?;
+    set_setting(conn, "gmail_connected_email", &config.connected_email)?;
+    Ok(config)
+}
+
+pub fn save_gmail_connection(
+    conn: &Connection,
+    refresh_token: &str,
+    connected_email: Option<&str>,
+) -> DbResult<crate::wake::GmailConfig> {
+    let mut config = get_gmail_config(conn)?;
+    config.refresh_token = refresh_token.trim().to_string();
+    if let Some(email) = connected_email {
+        config.connected_email = email.trim().to_string();
+        if config.from.is_empty() {
+            config.from = config.connected_email.clone();
+        }
+    }
+    // Bypass save_gmail_config's blank-keep logic: these are the
+    // exact values to store.
+    let config = config.validated()?;
+    set_setting(conn, "gmail_refresh_token", &config.refresh_token)?;
+    set_setting(conn, "gmail_from", &config.from)?;
+    set_setting(conn, "gmail_connected_email", &config.connected_email)?;
+    Ok(config)
+}
+
+pub fn disconnect_gmail(conn: &Connection) -> DbResult<crate::wake::GmailConfig> {
+    set_setting(conn, "gmail_refresh_token", "")?;
+    set_setting(conn, "gmail_connected_email", "")?;
+    set_setting(conn, "gmail_oauth_state", "")?;
+    set_setting(conn, "gmail_oauth_state_expires", "0")?;
+    crate::wake::clear_gmail_access_token_cache();
+    get_gmail_config(conn)
+}
+
+/// Short-lived OAuth CSRF state, stored server-side only.
+pub fn save_gmail_oauth_state(conn: &Connection, state: &str, admin_port: u16) -> DbResult<()> {
+    set_setting(conn, "gmail_oauth_state", state)?;
+    set_setting(conn, "gmail_oauth_state_expires", &(now() + 600).to_string())?;
+    set_setting(conn, "gmail_oauth_admin_port", &admin_port.to_string())?;
+    Ok(())
+}
+
+/// Consume the OAuth state exactly once. Returns the admin port
+/// the flow started on (for the exact redirect URI), if valid.
+pub fn take_gmail_oauth_state(conn: &Connection, state: &str) -> DbResult<Option<u16>> {
+    let saved = get_setting(conn, "gmail_oauth_state")?.unwrap_or_default();
+    let expires = get_setting(conn, "gmail_oauth_state_expires")?
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let port = get_setting(conn, "gmail_oauth_admin_port")?
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(8787);
+    set_setting(conn, "gmail_oauth_state", "")?;
+    set_setting(conn, "gmail_oauth_state_expires", "0")?;
+    if state.is_empty() || saved.is_empty() || state != saved || expires < now() {
+        return Ok(None);
+    }
+    Ok(Some(port))
+}
+
+/// Selected wake transport + both configs. New installs default
+/// to Gmail API; an install that already configured SMTP before
+/// v0.5.1 keeps SMTP until the user switches in Settings.
+pub fn get_wake_email_config(conn: &Connection) -> DbResult<crate::wake::WakeEmailConfig> {
+    let smtp = get_smtp_config(conn)?;
+    let gmail = get_gmail_config(conn)?;
+    let transport = match get_setting(conn, "wake_transport")? {
+        Some(value) => crate::wake::WakeTransport::parse(&value)
+            .unwrap_or(crate::wake::WakeTransport::GmailApi),
+        None if smtp.is_configured() && !gmail.is_connected() => {
+            crate::wake::WakeTransport::Smtp
+        }
+        None => crate::wake::WakeTransport::GmailApi,
+    };
+    Ok(crate::wake::WakeEmailConfig {
+        transport,
+        smtp,
+        gmail,
+    })
+}
+
+pub fn save_wake_transport(
+    conn: &Connection,
+    transport: crate::wake::WakeTransport,
+) -> DbResult<()> {
+    set_setting(conn, "wake_transport", transport.as_str())
+}
+
 pub fn create_project(conn: &Connection, name: &str, description: &str) -> DbResult<i64> {
     let name = name.trim();
     if name.is_empty() {
@@ -1757,4 +1887,66 @@ mod tests {
         // Masked JSON never carries the password.
         assert!(!saved.to_json().to_string().contains("abcdefghijklmnop"));
     }
+    #[test]
+    fn gmail_settings_state_and_transport_defaults() {
+        let conn = test_db();
+        // New install: Gmail API is the default transport.
+        let config = get_wake_email_config(&conn).unwrap();
+        assert_eq!(config.transport, crate::wake::WakeTransport::GmailApi);
+        assert!(!config.gmail.is_connected());
+
+        let saved = save_gmail_config(&conn, crate::wake::GmailConfig {
+            client_id: "client-123".into(),
+            client_secret: "secret-xyz".into(),
+            from: "abdo@example.com".into(),
+            ..Default::default()
+        }).unwrap();
+        assert!(saved.has_client());
+        assert!(!saved.is_connected());
+        // Blank secret keeps the stored one.
+        let saved = save_gmail_config(&conn, crate::wake::GmailConfig {
+            client_id: "client-123".into(),
+            client_secret: String::new(),
+            from: "abdo@example.com".into(),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(saved.client_secret, "secret-xyz");
+
+        // Connect: refresh token stored, masked in JSON.
+        let connected = save_gmail_connection(&conn, "refresh-123", Some("abdo@example.com")).unwrap();
+        assert!(connected.is_connected());
+        let json = connected.to_json().to_string();
+        assert!(!json.contains("secret-xyz") && !json.contains("refresh-123"), "{json}");
+
+        // Changing Client ID clears the old refresh token.
+        let changed = save_gmail_config(&conn, crate::wake::GmailConfig {
+            client_id: "other-client".into(),
+            client_secret: "other-secret".into(),
+            from: "abdo@example.com".into(),
+            ..Default::default()
+        }).unwrap();
+        assert!(!changed.is_connected());
+        assert!(changed.refresh_token.is_empty());
+
+        // OAuth state: one-time use, wrong state rejected.
+        save_gmail_oauth_state(&conn, "state-abc", 9999).unwrap();
+        assert_eq!(take_gmail_oauth_state(&conn, "wrong").unwrap(), None);
+        save_gmail_oauth_state(&conn, "state-abc", 9999).unwrap();
+        assert_eq!(take_gmail_oauth_state(&conn, "state-abc").unwrap(), Some(9999));
+        assert_eq!(take_gmail_oauth_state(&conn, "state-abc").unwrap(), None);
+
+        // Disconnect forgets the connection.
+        save_gmail_connection(&conn, "refresh-456", None).unwrap();
+        let disconnected = disconnect_gmail(&conn).unwrap();
+        assert!(!disconnected.is_connected());
+        assert!(disconnected.refresh_token.is_empty());
+
+        // Transport selection round-trips.
+        save_wake_transport(&conn, crate::wake::WakeTransport::Smtp).unwrap();
+        assert_eq!(
+            get_wake_email_config(&conn).unwrap().transport,
+            crate::wake::WakeTransport::Smtp
+        );
+    }
+
 }
