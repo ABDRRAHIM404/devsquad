@@ -78,6 +78,14 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   dropdown is open, where plain Enter/Tab still picks the mention.
   IME composition is never intercepted, so Enter confirming a
   candidate does not send.
+- **Windowed history (v0.5.6).** Old chat sleeps: a channel opens
+  with only its latest 50 messages, scrolling to the top (or the
+  "Load older" button) pulls the previous page, and the rendered
+  list is capped at 200 messages so long chats stay fast. Polling
+  appends only new messages (edits/deletes in view still sync),
+  reply-quote clicks load the window around the original, and the
+  "Back to latest" pill returns from deep history. Unread badges
+  are unchanged; the portal still shows the latest 100.
 - **Typing / thinking indicators (v0.5.2).** When an API assistant
   is generating, its channel shows a stacked bubble — avatar, name
   in its colour, "is thinking", animated dots and elapsed seconds —

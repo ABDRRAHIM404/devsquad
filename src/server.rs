@@ -736,9 +736,36 @@ fn route(
             let Some(channel_id) = parse_id(channel_id) else {
                 return json_err(400, "bad channel id");
             };
-            match db::list_messages(&conn, channel_id, 0, 200) {
-                Ok(messages) => json_ok(messages),
-                Err(e) => json_err(500, &e),
+            // Windowed history (v0.5.6): any pagination param
+            // switches to the page envelope; no params keeps the
+            // legacy latest-200 array.
+            let params = query_params(query);
+            let param_id = |name: &str| {
+                params.get(name).and_then(|value| value.parse::<i64>().ok())
+            };
+            if params.contains_key("limit")
+                || params.contains_key("before_id")
+                || params.contains_key("after_id")
+                || params.contains_key("around_id")
+            {
+                match db::list_messages_page(
+                    &conn,
+                    channel_id,
+                    param_id("before_id"),
+                    param_id("after_id"),
+                    param_id("around_id"),
+                    param_id("limit").unwrap_or(50),
+                    param_id("changed_since"),
+                    param_id("window_from"),
+                ) {
+                    Ok(page) => json_ok(page),
+                    Err(e) => json_err(400, &e),
+                }
+            } else {
+                match db::list_messages(&conn, channel_id, 0, 200) {
+                    Ok(messages) => json_ok(messages),
+                    Err(e) => json_err(500, &e),
+                }
             }
         }
         (Method::Post, ["api", "channels", channel_id, "messages"]) => {
@@ -1020,5 +1047,10 @@ mod tests {
         assert!(APP_JS.contains("event.isComposing || event.keyCode === 229"));
         assert!(APP_JS.contains("return \"newline\""));
         assert!(INDEX_HTML.contains("<textarea id=\"message-input\""));
+        // Windowed history (v0.5.6) ships in the bundle.
+        assert!(APP_JS.contains("const MAX_RENDERED_MESSAGES = 200"));
+        assert!(APP_JS.contains("before_id="));
+        assert!(APP_JS.contains("around_id="));
+        assert!(STYLE_CSS.contains(".load-older"));
     }
 }

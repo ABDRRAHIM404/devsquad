@@ -1,8 +1,9 @@
 // DevSquad interface logic (liquid glass UI).
 // State: which project and channel are open. The page polls the open
-// channel, tasks and agents every few seconds. Polling only appends
-// new messages and only re-renders lists when they actually changed,
-// so it never resets scroll, composer text, focus or selection.
+// channel, tasks and agents every few seconds. Chat history is
+// windowed (v0.5.6): only the latest page renders, older pages load
+// on scroll-up, polling appends new messages only, and the rendered
+// DOM is capped — a long chat sleeps instead of slowing the page.
 
 const state = {
   projects: [],
@@ -11,7 +12,12 @@ const state = {
   projectId: null,
   channelId: null,
   renderedChannelId: null,
-  lastRenderedMessageId: 0,
+  windowOldestId: 0, // oldest rendered message id (0 = none)
+  windowNewestId: 0, // newest rendered message id
+  hasMoreBefore: false, // older history exists above the window
+  detached: false, // window does not include the latest messages
+  loadingOlder: false,
+  changedSince: 0, // server time of last poll, for edit/delete sync
   tasksSignature: "",
   agentsSignature: "",
   channelsSignature: "",
@@ -20,8 +26,7 @@ const state = {
   totalUnread: 0,
   presence: [], // live typing/thinking rows for the open project
   presenceSignature: "",
-  messagesById: {}, // id -> message (open channel, for actions/reply)
-  messagesSignature: "",
+  messagesById: {}, // id -> message (rendered window only)
   replyTo: null, // message being replied to, or null
 };
 
@@ -842,8 +847,9 @@ function startEditMessage(message, node) {
         method: "PATCH",
         body: JSON.stringify({ body: text }),
       });
-      state.messagesSignature = "";
-      await loadMessages();
+      message.body = text;
+      message.edited_at = Math.floor(Date.now() / 1000);
+      node.replaceWith(messageNode(message, false));
     } catch (error) { showToast(error.message); }
   };
 }
@@ -857,22 +863,17 @@ async function deleteMessage(message) {
   try {
     await api(`/api/messages/${message.id}`, { method: "DELETE" });
     if (state.replyTo?.id === message.id) setReplyTo(null);
-    state.messagesSignature = "";
-    await loadMessages();
+    message.deleted = true;
+    message.body = "";
+    messagesBox.querySelector(`[data-message-id="${message.id}"]`)
+      ?.replaceWith(messageNode(message, false));
   } catch (error) { showToast(error.message); }
 }
 
 messagesBox.addEventListener("click", (event) => {
   const quote = event.target.closest("[data-quote-target]");
   if (quote) {
-    const target = messagesBox.querySelector(
-      `[data-message-id="${quote.dataset.quoteTarget}"]`);
-    if (target) {
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
-      target.classList.remove("flash");
-      void target.offsetWidth; // restart the highlight animation
-      target.classList.add("flash");
-    }
+    jumpToMessage(Number(quote.dataset.quoteTarget));
     return;
   }
   const button = event.target.closest(".message-actions button[data-action]");
@@ -892,12 +893,23 @@ function nearBottom() {
 }
 function scrollToBottom(smooth) {
   messagesBox.scrollTo({ top: messagesBox.scrollHeight, behavior: smooth ? "smooth" : "auto" });
-  $("new-messages-pill").classList.add("hidden");
+  if (!state.detached) $("new-messages-pill").classList.add("hidden");
 }
 messagesBox.addEventListener("scroll", () => {
-  if (nearBottom()) $("new-messages-pill").classList.add("hidden");
+  if (nearBottom() && !state.detached) {
+    $("new-messages-pill").classList.add("hidden");
+  }
+  // Scrolling to the top pulls the previous page of history in.
+  if (messagesBox.scrollTop < 140) loadOlderMessages();
 });
-$("new-messages-pill").onclick = () => scrollToBottom(true);
+$("new-messages-pill").onclick = () => {
+  if (state.detached) {
+    loadMessages(true); // back to the latest window
+  } else {
+    trimMessageWindow(true);
+    scrollToBottom(true);
+  }
+};
 
 // What a composer key press means. Pure, unit-tested.
 // - IME composition: never intercept (Enter confirms the candidate).
@@ -943,51 +955,220 @@ function autoResizeComposer() {
   else messagesBox.scrollTop = scrollTop;
 }
 
+// ------------------------------------------------- windowed history
+// Old chat sleeps: render the latest page, load older pages on
+// scroll-up, cap the rendered DOM, and let polling append only
+// what is new (plus edit/delete changes inside the window).
+const MESSAGE_PAGE = 50;
+const MAX_RENDERED_MESSAGES = 200;
+
+function renderedMessageNodes() {
+  return [...messagesBox.querySelectorAll(".message[data-message-id]")];
+}
+
+function updateLoadOlderButton() {
+  let button = messagesBox.querySelector(".load-older");
+  if (!state.hasMoreBefore) {
+    button?.remove();
+    return;
+  }
+  if (!button) {
+    button = document.createElement("button");
+    button.type = "button";
+    button.className = "load-older";
+    button.onclick = () => loadOlderMessages();
+    messagesBox.prepend(button);
+  }
+  button.disabled = state.loadingOlder;
+  button.textContent = state.loadingOlder
+    ? "Loading older messages…"
+    : "↑ Load older messages";
+}
+
+function updateDetachedPill() {
+  const pill = $("new-messages-pill");
+  if (state.detached) {
+    pill.textContent = "↓ Back to latest";
+    pill.classList.remove("hidden");
+  } else {
+    pill.textContent = "↓ New messages";
+  }
+}
+
+// Cap the rendered DOM by dropping nodes from the far end. Trimming
+// the top keeps the latest window (older history reloads on
+// scroll-up); trimming the bottom detaches from the latest.
+function trimMessageWindow(fromTop) {
+  const nodes = renderedMessageNodes();
+  let excess = nodes.length - MAX_RENDERED_MESSAGES;
+  if (excess <= 0) return;
+  const victims = fromTop ? nodes.slice(0, excess) : nodes.slice(-excess);
+  for (const node of victims) {
+    delete state.messagesById[node.dataset.messageId];
+    node.remove();
+  }
+  const remaining = renderedMessageNodes();
+  if (remaining.length > 0) {
+    state.windowOldestId = Number(remaining[0].dataset.messageId);
+    state.windowNewestId = Number(remaining[remaining.length - 1].dataset.messageId);
+  }
+  if (fromTop) state.hasMoreBefore = true;
+  else state.detached = true;
+  updateLoadOlderButton();
+  updateDetachedPill();
+}
+
+// Replace the whole rendered window with one fetched page.
+function renderMessageWindow(page) {
+  const messages = page.messages || [];
+  state.messagesById = Object.fromEntries(messages.map((m) => [m.id, m]));
+  state.windowOldestId = messages.length ? messages[0].id : 0;
+  state.windowNewestId = messages.length ? messages[messages.length - 1].id : 0;
+  state.hasMoreBefore = !!page.has_more_before;
+  state.detached = !!page.has_more_after;
+  state.changedSince = page.server_time || state.changedSince;
+  state.renderedChannelId = state.channelId;
+  messagesBox.innerHTML = "";
+  if (messages.length === 0) {
+    messagesBox.innerHTML = '<div class="empty-note">No messages yet. Say hello to your squad.</div>';
+  } else {
+    for (const message of messages) messagesBox.appendChild(messageNode(message, false));
+  }
+  updateLoadOlderButton();
+  updateDetachedPill();
+  renderPresence();
+}
+
+async function loadOlderMessages() {
+  if (!state.channelId || !state.hasMoreBefore || state.loadingOlder) return;
+  if (state.renderedChannelId !== state.channelId || !state.windowOldestId) return;
+  const channelId = state.channelId;
+  state.loadingOlder = true;
+  updateLoadOlderButton();
+  try {
+    const page = await api(
+      `/api/channels/${channelId}/messages?before_id=${state.windowOldestId}&limit=${MESSAGE_PAGE}`);
+    if (channelId !== state.channelId) return;
+    const older = page.messages || [];
+    if (older.length > 0) {
+      // Prepend without moving what the user is reading.
+      const oldHeight = messagesBox.scrollHeight;
+      const oldTop = messagesBox.scrollTop;
+      const anchor = messagesBox.querySelector(".load-older");
+      const fragment = document.createDocumentFragment();
+      for (const message of older) {
+        state.messagesById[message.id] = message;
+        fragment.appendChild(messageNode(message, false));
+      }
+      if (anchor) anchor.after(fragment);
+      else messagesBox.prepend(fragment);
+      state.windowOldestId = older[0].id;
+      messagesBox.style.scrollBehavior = "auto";
+      messagesBox.scrollTop = oldTop + (messagesBox.scrollHeight - oldHeight);
+      messagesBox.style.scrollBehavior = "";
+    }
+    state.hasMoreBefore = !!page.has_more_before;
+    trimMessageWindow(false); // cap DOM; bottom trim detaches
+  } catch (_) {
+    // Keep the button; the next scroll/click retries.
+  } finally {
+    state.loadingOlder = false;
+    if (channelId === state.channelId) updateLoadOlderButton();
+  }
+}
+
+// Reply-quote jump: scroll to the parent if rendered, otherwise
+// load the window around it; if it is gone, the snippet remains.
+async function jumpToMessage(messageId) {
+  const flash = (node) => {
+    node.scrollIntoView({ behavior: "smooth", block: "center" });
+    node.classList.remove("flash");
+    void node.offsetWidth; // restart the highlight animation
+    node.classList.add("flash");
+  };
+  const existing = messagesBox.querySelector(`[data-message-id="${messageId}"]`);
+  if (existing) return flash(existing);
+  if (!state.channelId) return;
+  const channelId = state.channelId;
+  try {
+    const page = await api(
+      `/api/channels/${channelId}/messages?around_id=${messageId}&limit=${MESSAGE_PAGE}`);
+    if (channelId !== state.channelId) return;
+    renderMessageWindow(page);
+    const target = messagesBox.querySelector(`[data-message-id="${messageId}"]`);
+    if (target) flash(target);
+  } catch (_) {
+    showToast("Original message is no longer available — the quote above is all that remains");
+  }
+}
+
 async function loadMessages(force = false, ownSend = false) {
   if (!state.channelId) return;
   const channelId = state.channelId;
-  const messages = await api(`/api/channels/${channelId}/messages`);
-  if (channelId !== state.channelId) return; // user switched meanwhile
 
-  state.messagesById = Object.fromEntries(messages.map((m) => [m.id, m]));
-  const signature = JSON.stringify(messages.map((m) => [
-    m.id, m.body, m.edited_at, m.deleted, m.reply_to_id,
-  ]));
-  const changedExisting = signature !== state.messagesSignature
-    && state.renderedChannelId === channelId
-    && messages.some((m) => m.id <= state.lastRenderedMessageId
-      && state.messagesSignature !== "");
-  const fullRender = force || state.renderedChannelId !== channelId || changedExisting;
-  if (fullRender) {
-    const keepScroll = changedExisting && !force;
-    const wasNearBottom = nearBottom();
-    const scrollTop = messagesBox.scrollTop;
-    messagesBox.innerHTML = "";
-    if (messages.length === 0) {
-      messagesBox.innerHTML = '<div class="empty-note">No messages yet. Say hello to your squad.</div>';
-    } else {
-      for (const message of messages) messagesBox.appendChild(messageNode(message, false));
-    }
-    state.renderedChannelId = channelId;
-    state.lastRenderedMessageId = messages.length ? messages[messages.length - 1].id : 0;
-    state.messagesSignature = signature;
-    renderPresence();
-    if (keepScroll && !wasNearBottom) messagesBox.scrollTop = scrollTop;
-    else scrollToBottom(false);
+  // Open/switch channel, explicit reload, or sending while reading
+  // history: fetch just the latest page and render that window.
+  if (force || state.renderedChannelId !== channelId || (ownSend && state.detached)) {
+    const page = await api(
+      `/api/channels/${channelId}/messages?limit=${MESSAGE_PAGE}`);
+    if (channelId !== state.channelId) return; // user switched meanwhile
+    renderMessageWindow(page);
+    scrollToBottom(false);
     return;
   }
 
-  const fresh = messages.filter((m) => m.id > state.lastRenderedMessageId);
-  state.messagesSignature = signature;
+  // Poll: append only new messages; edits/deletes inside the
+  // rendered window ride along as `changed`. While detached in
+  // history, fetch almost nothing — just changes + the pill.
+  let page = await api(
+    `/api/channels/${channelId}/messages?after_id=${state.windowNewestId}`
+    + `&limit=${state.detached ? 1 : MESSAGE_PAGE}`
+    + `&changed_since=${state.changedSince}&window_from=${state.windowOldestId}`);
+  if (channelId !== state.channelId) return;
+  state.changedSince = page.server_time || state.changedSince;
+
+  for (const changed of page.changed || []) {
+    state.messagesById[changed.id] = changed;
+    const node = messagesBox.querySelector(`[data-message-id="${changed.id}"]`);
+    // Never clobber an edit in progress.
+    if (node && !node.querySelector(".edit-box")) {
+      node.replaceWith(messageNode(changed, false));
+    }
+  }
+
+  if (state.detached) {
+    updateDetachedPill();
+    return;
+  }
+
+  let fresh = page.messages || [];
+  // A burst bigger than one page: keep pulling (bounded) so the
+  // window never has a gap.
+  let pulls = 0;
+  while (page.has_more_after && fresh.length > 0 && pulls < 3) {
+    pulls += 1;
+    page = await api(
+      `/api/channels/${channelId}/messages?after_id=${fresh[fresh.length - 1].id}`
+      + `&limit=${MESSAGE_PAGE}`);
+    if (channelId !== state.channelId) return;
+    fresh = fresh.concat(page.messages || []);
+  }
   if (fresh.length === 0) return;
+
   const wasNearBottom = nearBottom();
   messagesBox.querySelector(".empty-note")?.remove();
-  for (const message of fresh) messagesBox.appendChild(messageNode(message, true));
+  if (!state.windowOldestId) state.windowOldestId = fresh[0].id;
+  for (const message of fresh) {
+    state.messagesById[message.id] = message;
+    messagesBox.appendChild(messageNode(message, true));
+  }
+  state.windowNewestId = fresh[fresh.length - 1].id;
   renderPresence(); // keep typing bubbles after the newest message
-  state.lastRenderedMessageId = fresh[fresh.length - 1].id;
   if (wasNearBottom || ownSend) {
+    trimMessageWindow(true);
     scrollToBottom(true);
   } else {
+    $("new-messages-pill").textContent = "↓ New messages";
     $("new-messages-pill").classList.remove("hidden");
   }
 }
@@ -1032,6 +1213,12 @@ function presenceElapsedText(startedAt) {
 
 function renderPresence() {
   if (!messagesBox) return;
+  // Typing bubbles belong at the latest messages, not in a
+  // detached history window.
+  if (state.detached) {
+    messagesBox.querySelectorAll(".presence-bubble").forEach((node) => node.remove());
+    return;
+  }
   const wasNearBottom = nearBottom();
   const hadBubbles = !!messagesBox.querySelector(".presence-bubble");
   messagesBox.querySelectorAll(".presence-bubble").forEach((node) => node.remove());

@@ -88,6 +88,11 @@ pub fn init(conn: &Connection) -> DbResult<()> {
             created_at  INTEGER NOT NULL
         );
 
+        -- Windowed history (v0.5.6): every message read is
+        -- channel + id range, so long chats stay cheap.
+        CREATE INDEX IF NOT EXISTS idx_messages_channel
+            ON messages(channel_id, id);
+
         CREATE TABLE IF NOT EXISTS tasks (
             id               INTEGER PRIMARY KEY AUTOINCREMENT,
             project_id       INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -825,26 +830,25 @@ pub fn delete_message(
     Ok(())
 }
 
-pub fn list_messages(
+/// Shared message-row query. `suffix` continues the WHERE clause
+/// (channel is ?1) with ORDER BY / LIMIT; callers pass the rest of
+/// the parameters. Rows come back in query order.
+fn select_messages(
     conn: &Connection,
-    channel_id: i64,
-    after_id: i64,
-    limit: i64,
-) -> DbResult<Value> {
-    let limit = limit.clamp(1, 500);
-    let mut stmt = conn
-        .prepare(
-            "SELECT m.id, m.channel_id, m.author_type, m.author_name, m.body,
-                    m.created_at, m.reply_to_id, m.edited_at, m.deleted_at,
-                    p.author_name, p.author_type, p.body, p.deleted_at
-             FROM messages m
-             LEFT JOIN messages p ON p.id = m.reply_to_id
-             WHERE m.channel_id = ?1 AND m.id > ?2
-             ORDER BY m.id DESC LIMIT ?3",
-        )
-        .map_err(err)?;
+    suffix: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> DbResult<Vec<Value>> {
+    let sql = format!(
+        "SELECT m.id, m.channel_id, m.author_type, m.author_name, m.body,
+                m.created_at, m.reply_to_id, m.edited_at, m.deleted_at,
+                p.author_name, p.author_type, p.body, p.deleted_at
+         FROM messages m
+         LEFT JOIN messages p ON p.id = m.reply_to_id
+         WHERE m.channel_id = ?1 {suffix}"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(err)?;
     let rows = stmt
-        .query_map(params![channel_id, after_id, limit], |row| {
+        .query_map(params, |row| {
             let deleted = row.get::<_, Option<i64>>(8)?.is_some();
             let reply_to_id = row.get::<_, Option<i64>>(6)?;
             let reply = match reply_to_id {
@@ -885,8 +889,127 @@ pub fn list_messages(
     for row in rows {
         out.push(row.map_err(err)?);
     }
+    Ok(out)
+}
+
+pub fn list_messages(
+    conn: &Connection,
+    channel_id: i64,
+    after_id: i64,
+    limit: i64,
+) -> DbResult<Value> {
+    let limit = limit.clamp(1, 500);
+    let mut out = select_messages(
+        conn,
+        "AND m.id > ?2 ORDER BY m.id DESC LIMIT ?3",
+        &[&channel_id, &after_id, &limit],
+    )?;
     out.reverse(); // oldest first, like a chat
     Ok(Value::Array(out))
+}
+
+fn message_exists(conn: &Connection, channel_id: i64, cmp: &str, id: i64) -> DbResult<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE channel_id = ?1 AND id {cmp} ?2)"
+    );
+    let found: i64 = conn
+        .query_row(&sql, params![channel_id, id], |row| row.get(0))
+        .map_err(err)?;
+    Ok(found != 0)
+}
+
+/// One window of chat history for the admin UI (v0.5.6), so a long
+/// channel never ships or renders its whole past: latest `limit`
+/// by default, the page before `before_id`, new messages after
+/// `after_id` (polling), or a window centred on `around_id`
+/// (reply-quote jump). `has_more_before`/`has_more_after` tell the
+/// UI whether older/newer history exists outside the window.
+/// With `after_id`, `changed_since` + `window_from` also return
+/// edits/deletes inside the already-rendered window, so polling
+/// stays append-only without missing them.
+pub fn list_messages_page(
+    conn: &Connection,
+    channel_id: i64,
+    before_id: Option<i64>,
+    after_id: Option<i64>,
+    around_id: Option<i64>,
+    limit: i64,
+    changed_since: Option<i64>,
+    window_from: Option<i64>,
+) -> DbResult<Value> {
+    let limit = limit.clamp(1, 200);
+    let mut changed: Vec<Value> = Vec::new();
+    let (messages, has_more_before, has_more_after) = if let Some(around) = around_id {
+        if !message_exists(conn, channel_id, "=", around)? {
+            return Err(format!("message {around} not found in this channel"));
+        }
+        let older_limit = limit / 2;
+        let newer_limit = limit - older_limit;
+        let mut older = select_messages(
+            conn,
+            "AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3",
+            &[&channel_id, &around, &(older_limit + 1)],
+        )?;
+        let has_more_before = older.len() as i64 > older_limit;
+        older.truncate(older_limit as usize);
+        older.reverse();
+        let mut newer = select_messages(
+            conn,
+            "AND m.id >= ?2 ORDER BY m.id ASC LIMIT ?3",
+            &[&channel_id, &around, &(newer_limit + 1)],
+        )?;
+        let has_more_after = newer.len() as i64 > newer_limit;
+        newer.truncate(newer_limit as usize);
+        older.extend(newer);
+        (older, has_more_before, has_more_after)
+    } else if let Some(before) = before_id {
+        let mut page = select_messages(
+            conn,
+            "AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3",
+            &[&channel_id, &before, &(limit + 1)],
+        )?;
+        let has_more_before = page.len() as i64 > limit;
+        page.truncate(limit as usize);
+        page.reverse();
+        let has_more_after = message_exists(conn, channel_id, ">=", before)?;
+        (page, has_more_before, has_more_after)
+    } else if let Some(after) = after_id {
+        let mut page = select_messages(
+            conn,
+            "AND m.id > ?2 ORDER BY m.id ASC LIMIT ?3",
+            &[&channel_id, &after, &(limit + 1)],
+        )?;
+        let has_more_after = page.len() as i64 > limit;
+        page.truncate(limit as usize);
+        let has_more_before = message_exists(conn, channel_id, "<=", after)?;
+        if let (Some(since), Some(from)) = (changed_since, window_from) {
+            changed = select_messages(
+                conn,
+                "AND m.id >= ?2 AND m.id <= ?3
+                 AND (m.edited_at >= ?4 OR m.deleted_at >= ?4)
+                 ORDER BY m.id ASC LIMIT 200",
+                &[&channel_id, &from, &after, &since],
+            )?;
+        }
+        (page, has_more_before, has_more_after)
+    } else {
+        let mut page = select_messages(
+            conn,
+            "ORDER BY m.id DESC LIMIT ?2",
+            &[&channel_id, &(limit + 1)],
+        )?;
+        let has_more_before = page.len() as i64 > limit;
+        page.truncate(limit as usize);
+        page.reverse();
+        (page, has_more_before, false)
+    };
+    Ok(json!({
+        "messages": messages,
+        "changed": changed,
+        "has_more_before": has_more_before,
+        "has_more_after": has_more_after,
+        "server_time": now(),
+    }))
 }
 
 // --------------------------------------------------------------- presence
@@ -2360,5 +2483,75 @@ mod tests {
         assert_eq!(reply["reply"]["snippet"], "message deleted");
         assert!(edit_message(&conn, nova_msg, "agent", "Nova", "back").is_err());
         assert!(delete_message(&conn, nova_msg, "human", "You", true).is_err());
+    }
+    #[test]
+    fn message_windows_page_through_long_history() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general_id = channel_id(&channels, "general");
+        let mut ids = Vec::new();
+        for n in 1..=500 {
+            ids.push(post_message(&conn, general_id, "agent", "Nova", &format!("msg {n}")).unwrap());
+        }
+        let page_ids = |page: &Value| -> Vec<i64> {
+            page["messages"].as_array().unwrap().iter()
+                .map(|m| m["id"].as_i64().unwrap()).collect()
+        };
+
+        // Latest window: bounded payload, older history exists.
+        let page = list_messages_page(&conn, general_id, None, None, None, 50, None, None).unwrap();
+        assert_eq!(page_ids(&page), ids[450..500]);
+        assert_eq!(page["has_more_before"], true);
+        assert_eq!(page["has_more_after"], false);
+
+        // Page before the window, then before that again.
+        let page = list_messages_page(&conn, general_id, Some(ids[450]), None, None, 50, None, None).unwrap();
+        assert_eq!(page_ids(&page), ids[400..450]);
+        assert_eq!(page["has_more_before"], true);
+        assert_eq!(page["has_more_after"], true);
+        let page = list_messages_page(&conn, general_id, Some(ids[50]), None, None, 50, None, None).unwrap();
+        assert_eq!(page_ids(&page), ids[0..50]);
+        assert_eq!(page["has_more_before"], false);
+
+        // Polling after the newest: only new messages come back.
+        let extra = post_message(&conn, general_id, "agent", "Nova", "fresh").unwrap();
+        let page = list_messages_page(&conn, general_id, None, Some(ids[499]), None, 50, None, None).unwrap();
+        assert_eq!(page_ids(&page), vec![extra]);
+        assert_eq!(page["has_more_after"], false);
+        let page = list_messages_page(&conn, general_id, None, Some(extra), None, 50, None, None).unwrap();
+        assert!(page_ids(&page).is_empty());
+
+        // Around a middle message: centred window, both sides open.
+        let page = list_messages_page(&conn, general_id, None, None, Some(ids[250]), 50, None, None).unwrap();
+        let got = page_ids(&page);
+        assert_eq!(got.len(), 50);
+        assert!(got.contains(&ids[250]));
+        assert_eq!(page["has_more_before"], true);
+        assert_eq!(page["has_more_after"], true);
+        // Around a message from another channel / missing: error.
+        let rules_id = channel_id(&channels, "rules");
+        let rules_msg = list_messages(&conn, rules_id, 0, 50).unwrap()[0]["id"].as_i64().unwrap();
+        assert!(list_messages_page(&conn, general_id, None, None, Some(rules_msg), 50, None, None).is_err());
+        assert!(list_messages_page(&conn, general_id, None, None, Some(99999), 50, None, None).is_err());
+
+        // Edits/deletes inside the rendered window surface via
+        // changed_since on the next poll; outside it they do not.
+        let since = now();
+        edit_message(&conn, ids[460], "agent", "Nova", "edited").unwrap();
+        delete_message(&conn, ids[461], "agent", "Nova", false).unwrap();
+        edit_message(&conn, ids[10], "agent", "Nova", "old edit").unwrap();
+        let page = list_messages_page(
+            &conn, general_id, None, Some(extra), None, 50, Some(since), Some(ids[450]),
+        ).unwrap();
+        let changed: Vec<i64> = page["changed"].as_array().unwrap().iter()
+            .map(|m| m["id"].as_i64().unwrap()).collect();
+        assert_eq!(changed, vec![ids[460], ids[461]]);
+        assert_eq!(page["changed"][0]["body"], "edited");
+        assert_eq!(page["changed"][1]["deleted"], true);
+
+        // Limit is clamped so one request can never pull everything.
+        let page = list_messages_page(&conn, general_id, None, None, None, 100000, None, None).unwrap();
+        assert_eq!(page_ids(&page).len(), 200);
     }
 }

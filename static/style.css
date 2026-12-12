@@ -298,6 +298,22 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   z-index: 3;
 }
 #new-messages-pill:active { transform: translateX(-50%) scale(0.95); }
+
+/* Windowed history (v0.5.6): older pages load from the top. */
+.load-older {
+  display: block;
+  margin: 2px auto 16px;
+  border: 1px solid rgba(255,255,255,0.28);
+  border-radius: 99px;
+  padding: 7px 16px;
+  background: rgba(255,255,255,0.08);
+  color: rgba(226,232,255,0.9);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.load-older:hover:not(:disabled) { background: rgba(255,255,255,0.16); }
+.load-older:disabled { opacity: 0.55; cursor: default; }
 @keyframes pill-pop {
   from { opacity: 0; transform: translate(-50%, 10px) scale(0.9); }
   to   { opacity: 1; transform: translate(-50%, 0) scale(1); }
