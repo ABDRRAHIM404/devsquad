@@ -899,6 +899,25 @@ messagesBox.addEventListener("scroll", () => {
 });
 $("new-messages-pill").onclick = () => scrollToBottom(true);
 
+// What a composer key press means. Pure, unit-tested.
+// - IME composition: never intercept (Enter confirms the candidate).
+// - Mention dropdown open: plain Enter/Tab picks, arrows move,
+//   Escape closes — but Shift+Enter still makes a new line.
+// - Dropdown closed: Enter sends, Shift+Enter makes a new line.
+function composerKeyAction(key, shiftKey, isComposing, mentionOpen) {
+  if (isComposing) return "ignore";
+  if (key === "Enter" && shiftKey) return "newline";
+  if (mentionOpen) {
+    if (key === "ArrowDown") return "mention-next";
+    if (key === "ArrowUp") return "mention-prev";
+    if (key === "Enter" || key === "Tab") return "mention-pick";
+    if (key === "Escape") return "mention-close";
+    return "ignore";
+  }
+  if (key === "Enter") return "send";
+  return "ignore";
+}
+
 // Composer grows upward with the text, up to 4 lines, then scrolls
 // inside itself (like Muse chat). Pure height math, unit-tested.
 function composerHeight(scrollHeight, lineHeight, verticalPadding) {
@@ -1172,32 +1191,36 @@ input.addEventListener("input", () => {
   autoResizeComposer();
   updateMentionDropdown();
 });
-// Enter sends, Shift+Enter makes a new line. When the mention
-// dropdown is open, Enter picks the mention instead (handler below).
+// One key handler for the composer; composerKeyAction decides.
+// "newline" needs no code: the textarea's default inserts the line
+// break, then the input event grows the composer and refreshes the
+// mention dropdown.
 input.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !mention.open) {
+  const action = composerKeyAction(
+    event.key,
+    event.shiftKey,
+    event.isComposing || event.keyCode === 229,
+    mention.open,
+  );
+  if (action === "send") {
     event.preventDefault();
     $("message-form").requestSubmit();
+  } else if (action === "mention-pick") {
+    event.preventDefault();
+    pickMention(mention.items[mention.active]);
+  } else if (action === "mention-next" || action === "mention-prev") {
+    event.preventDefault();
+    const step = action === "mention-next" ? 1 : -1;
+    mention.active = (mention.active + step + mention.items.length) % mention.items.length;
+    renderMentionDropdown();
+  } else if (action === "mention-close") {
+    event.preventDefault();
+    closeMentionDropdown();
   }
 });
 window.addEventListener("resize", autoResizeComposer);
 input.addEventListener("click", updateMentionDropdown);
 input.addEventListener("blur", () => setTimeout(closeMentionDropdown, 120));
-input.addEventListener("keydown", (event) => {
-  if (!mention.open) return;
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-    event.preventDefault();
-    const step = event.key === "ArrowDown" ? 1 : -1;
-    mention.active = (mention.active + step + mention.items.length) % mention.items.length;
-    renderMentionDropdown();
-  } else if (event.key === "Enter" || event.key === "Tab") {
-    event.preventDefault();
-    pickMention(mention.items[mention.active]);
-  } else if (event.key === "Escape") {
-    event.preventDefault();
-    closeMentionDropdown();
-  }
-});
 
 // --------------------------------------------------------------------- tasks
 

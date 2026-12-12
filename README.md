@@ -73,6 +73,11 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   also got a layout rework: avatar + name/badge row with a
   reserved bell/edit/delete actions row underneath that fades in
   on hover without shifting content.
+- **Composer keys (v0.5.5).** Enter sends, Shift+Enter inserts a
+  new line (and grows the composer) — including while the @mention
+  dropdown is open, where plain Enter/Tab still picks the mention.
+  IME composition is never intercepted, so Enter confirming a
+  candidate does not send.
 - **Typing / thinking indicators (v0.5.2).** When an API assistant
   is generating, its channel shows a stacked bubble — avatar, name
   in its colour, "is thinking", animated dots and elapsed seconds —

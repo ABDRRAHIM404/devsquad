@@ -1006,3 +1006,19 @@ fn route(
         _ => json_err(404, "not found"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_key_logic_is_embedded() {
+        // Shift+Enter newline, mention pick precedence, IME safety
+        // live in composerKeyAction (unit-tested in node); guard that
+        // the shipped bundle carries it and the textarea composer.
+        assert!(APP_JS.contains("function composerKeyAction"));
+        assert!(APP_JS.contains("event.isComposing || event.keyCode === 229"));
+        assert!(APP_JS.contains("return \"newline\""));
+        assert!(INDEX_HTML.contains("<textarea id=\"message-input\""));
+    }
+}
