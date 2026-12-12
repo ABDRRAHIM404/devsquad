@@ -52,13 +52,28 @@ function profileFor(name, authorType) {
   return PALETTE[hash % PALETTE.length];
 }
 
+// Built-in 3D profile pictures for the named bots (v0.5.3),
+// matched case-insensitively. Everyone else keeps the gradient
+// initial; the image also falls back to it if it ever fails.
+const BOT_AVATARS = {
+  astro: "/avatars/astro.webp",
+  instinct: "/avatars/instinct.webp",
+  nova: "/avatars/nova.webp",
+};
+
 function avatarHtml(name, authorType, clickable) {
   const profile = profileFor(name, authorType);
   const initial = escapeHtml([...String(name).trim()][0]?.toUpperCase() || "?");
   const attrs = clickable
     ? ` class="avatar clickable" data-mention="${escapeAttr(name)}" title="Mention @${escapeAttr(name)}"`
     : ` class="avatar"`;
-  return `<div${attrs} style="background:${profile.gradient}">${initial}</div>`;
+  const picture = authorType === "agent"
+    ? BOT_AVATARS[String(name).trim().toLowerCase()]
+    : null;
+  const img = picture
+    ? `<img class="avatar-img" src="${picture}" alt="${escapeAttr(name)} avatar" loading="lazy" onerror="this.remove()">`
+    : "";
+  return `<div${attrs} style="background:${profile.gradient}"><span>${initial}</span>${img}</div>`;
 }
 
 // ------------------------------------------------------------------ helpers
@@ -737,6 +752,31 @@ messagesBox.addEventListener("scroll", () => {
 });
 $("new-messages-pill").onclick = () => scrollToBottom(true);
 
+// Composer grows upward with the text, up to 4 lines, then scrolls
+// inside itself (like Muse chat). Pure height math, unit-tested.
+function composerHeight(scrollHeight, lineHeight, verticalPadding) {
+  const max = lineHeight * 4 + verticalPadding;
+  return { height: Math.min(scrollHeight, max), scrolls: scrollHeight > max };
+}
+
+function autoResizeComposer() {
+  const wasNearBottom = nearBottom();
+  const scrollTop = messagesBox.scrollTop;
+  input.style.height = "auto";
+  const style = getComputedStyle(input);
+  const lineHeight = parseFloat(style.lineHeight) || 22;
+  const verticalPadding =
+    (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+  const { height, scrolls } = composerHeight(input.scrollHeight, lineHeight, verticalPadding);
+  input.style.height = `${height}px`;
+  input.style.overflowY = scrolls ? "auto" : "hidden";
+  // Composer is pinned at the bottom and grows upward; the message
+  // list shrinks. Keep the reading position: follow only if the
+  // user was already near the bottom.
+  if (wasNearBottom) scrollToBottom(false);
+  else messagesBox.scrollTop = scrollTop;
+}
+
 async function loadMessages(force = false, ownSend = false) {
   if (!state.channelId) return;
   const channelId = state.channelId;
@@ -778,6 +818,7 @@ $("message-form").onsubmit = async (event) => {
   const body = input.value.trim();
   if (!body || !state.channelId) return;
   input.value = "";
+  autoResizeComposer();
   closeMentionDropdown();
   try {
     await api(`/api/channels/${state.channelId}/messages`, {
@@ -791,6 +832,7 @@ $("message-form").onsubmit = async (event) => {
     setTimeout(() => { loadPresence().catch(() => {}); loadAgents().catch(() => {}); }, 700);
   } catch (error) {
     input.value = body;
+    autoResizeComposer();
     showToast(error.message);
   }
   input.focus();
@@ -936,6 +978,7 @@ function pickMention(agent) {
   input.value = input.value.slice(0, mention.start) + insert + input.value.slice(mention.end);
   const caret = mention.start + insert.length;
   closeMentionDropdown();
+  autoResizeComposer();
   input.focus();
   input.setSelectionRange(caret, caret);
 }
@@ -950,6 +993,7 @@ function insertMentionAtCaret(name) {
   const insert = `${needsSpace ? " " : ""}@${name} `;
   input.value = input.value.slice(0, start) + insert + input.value.slice(end);
   closeMentionDropdown();
+  autoResizeComposer();
   input.focus();
   const caret = start + insert.length;
   input.setSelectionRange(caret, caret);
@@ -960,7 +1004,20 @@ document.addEventListener("click", (event) => {
   if (target) insertMentionAtCaret(target.dataset.mention);
 });
 
-input.addEventListener("input", () => { mention.active = 0; updateMentionDropdown(); });
+input.addEventListener("input", () => {
+  mention.active = 0;
+  autoResizeComposer();
+  updateMentionDropdown();
+});
+// Enter sends, Shift+Enter makes a new line. When the mention
+// dropdown is open, Enter picks the mention instead (handler below).
+input.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !mention.open) {
+    event.preventDefault();
+    $("message-form").requestSubmit();
+  }
+});
+window.addEventListener("resize", autoResizeComposer);
 input.addEventListener("click", updateMentionDropdown);
 input.addEventListener("blur", () => setTimeout(closeMentionDropdown, 120));
 input.addEventListener("keydown", (event) => {

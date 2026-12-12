@@ -958,3 +958,30 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
 @media (prefers-reduced-motion: reduce) {
   .typing-dots span { animation: none; opacity: 0.8; transform: none; }
 }
+
+/* Bot profile pictures (v0.5.3): 3D avatar fills the round frame,
+   gradient + initial stays underneath as the fallback. */
+.avatar { position: relative; overflow: hidden; }
+.avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+/* Growing composer (v0.5.3): textarea auto-resizes 1→4 lines,
+   then scrolls inside. Pinned bottom; grows upward. */
+#message-form { align-items: flex-end; }
+#message-input {
+  resize: none;
+  line-height: 1.45;
+  max-height: calc(1.45em * 4 + 20px);
+  overflow-y: hidden;
+  font-family: inherit;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255,255,255,0.35) transparent;
+}
+#message-form button[type="submit"] { min-height: 42px; }

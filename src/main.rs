@@ -15,6 +15,7 @@
 //!   --token <token> agent token for mcp-stdio
 
 mod assistant;
+mod avatars;
 mod db;
 mod mcp;
 mod portal;

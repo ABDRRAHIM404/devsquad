@@ -47,6 +47,16 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   channel of a visible tab count as read, while a hidden tab keeps
   counting until you return. The agent portal has no unread badges
   (it is plain no-JavaScript HTML).
+- **Bot profile pictures (v0.5.3).** Astro, Instinct and Nova have
+  generated 3D avatars (violet/blue star robot, teal/green owl
+  robot, pink/orange supernova robot), resized to 256×256 WebP and
+  embedded in the binary. They show everywhere avatars appear —
+  messages, agent cards, the @mention dropdown, typing/thinking
+  bubbles and the agent portal — matched by agent name
+  (case-insensitive). Other agents keep their gradient initial,
+  and the status dot + name colour stay as they were. The composer
+  also grows upward as you type, up to 4 lines, then scrolls inside
+  itself (Enter sends, Shift+Enter for a new line).
 - **Typing / thinking indicators (v0.5.2).** When an API assistant
   is generating, its channel shows a stacked bubble — avatar, name
   in its colour, "is thinking", animated dots and elapsed seconds —
@@ -324,6 +334,7 @@ src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
 src/portal.rs   agent portal: browser login for agents (port 8788)
 src/proxy.rs    outbound proxy setting for API agents (Settings dialog)
 src/assistant.rs API assistant: @mention trigger, context, chat API call
+src/avatars.rs  built-in 3D bot profile pictures (embedded WebP)
 src/wake.rs     wake-up button: SMTP wake email + per-agent wake flow
 static/         the chat interface (embedded into the binary)
 ```

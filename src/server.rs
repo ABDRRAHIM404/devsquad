@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{assistant, db, mcp, proxy, wake};
+use crate::{assistant, avatars, db, mcp, proxy, wake};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -77,6 +77,30 @@ fn handle_request(db: &SharedDb, mut request: Request) {
         .and_then(|h| h.value.as_str().strip_prefix("Bearer ").map(str::to_string));
 
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    // Built-in bot avatars: binary WebP, embedded in the binary.
+    if matches!(method, Method::Get)
+        && segments.len() == 2
+        && segments[0] == "avatars"
+    {
+        if let Some(slug) = segments[1].strip_suffix(".webp") {
+            if let Some(bytes) = avatars::bytes_for_slug(slug) {
+                let header = Header::from_bytes(&b"Content-Type"[..], &b"image/webp"[..])
+                    .expect("valid header");
+                let cache = Header::from_bytes(
+                    &b"Cache-Control"[..],
+                    &b"public, max-age=86400"[..],
+                )
+                .expect("valid header");
+                let response = Response::from_data(bytes.to_vec())
+                    .with_status_code(StatusCode(200))
+                    .with_header(header)
+                    .with_header(cache);
+                let _ = request.respond(response);
+                return;
+            }
+        }
+    }
 
     let (status, content_type, payload) = route(
         db,

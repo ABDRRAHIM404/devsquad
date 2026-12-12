@@ -17,7 +17,7 @@
 //! Pages are plain HTML forms, no JavaScript required, with clear
 //! headings and labels so a browser-driving agent can use them.
 
-use crate::{assistant, db};
+use crate::{assistant, avatars, db};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -179,8 +179,11 @@ fn handle_request(db: &SharedDb, limiter: &LoginLimiter, mut request: Request) {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
 
-    let mut response = Response::from_string(result.body)
-        .with_status_code(StatusCode(result.status));
+    let mut response = match result.body_bytes {
+        Some(bytes) => Response::from_data(bytes),
+        None => Response::from_string(result.body),
+    }
+    .with_status_code(StatusCode(result.status));
     for (name, value) in result.headers {
         if let Ok(header) = Header::from_bytes(name.as_bytes(), value.as_bytes()) {
             response.add_header(header);
@@ -195,6 +198,7 @@ pub struct PortalResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    pub body_bytes: Option<Vec<u8>>,
 }
 
 fn base_headers() -> Vec<(String, String)> {
@@ -209,7 +213,7 @@ fn base_headers() -> Vec<(String, String)> {
         ("Cache-Control".into(), "no-store".into()),
         (
             "Content-Security-Policy".into(),
-            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"
+            "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'"
                 .into(),
         ),
     ]
@@ -220,6 +224,38 @@ fn html_response(status: u16, body: String) -> PortalResponse {
         status,
         headers: base_headers(),
         body,
+        body_bytes: None,
+    }
+}
+
+fn avatar_response(slug: &str) -> PortalResponse {
+    match avatars::bytes_for_slug(slug) {
+        Some(bytes) => {
+            let mut headers = base_headers();
+            headers.retain(|(name, _)| name != "Content-Type");
+            headers.push(("Content-Type".into(), "image/webp".into()));
+            PortalResponse {
+                status: 200,
+                headers,
+                body: String::new(),
+                body_bytes: Some(bytes.to_vec()),
+            }
+        }
+        None => not_found_page(),
+    }
+}
+
+/// Round profile picture for a named bot, or empty for agents that
+/// keep the gradient-initial fallback in the admin UI.
+fn avatar_img(name: &str, size: u32) -> String {
+    match avatars::path_for_name(name) {
+        Some(path) => format!(
+            "<img src=\"{}\" alt=\"{} avatar\" width=\"{size}\" height=\"{size}\" \
+             style=\"border-radius:50%;object-fit:cover;vertical-align:middle;margin-right:.45rem;border:2px solid rgba(255,255,255,.55)\">",
+            escape(&path),
+            escape(name)
+        ),
+        None => String::new(),
     }
 }
 
@@ -229,6 +265,7 @@ fn redirect(location: &str) -> PortalResponse {
     PortalResponse {
         status: 303,
         headers,
+        body_bytes: None,
         body: format!(
             "<!DOCTYPE html><html><body><p>Continue to <a href=\"{}\">{}</a>.</p></body></html>",
             escape(location),
@@ -370,7 +407,7 @@ fn format_ts(ts: i64) -> String {
 // HTML with no JavaScript, so browser agents can read and click it.
 const STYLE: &str = "body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;max-width:760px;margin:2rem auto;padding:1.6rem 1.8rem;line-height:1.55;color:#f2f4ff;border-radius:26px;background:linear-gradient(160deg,rgba(52,56,105,.88),rgba(28,31,64,.86));border:1px solid rgba(255,255,255,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 10px 24px rgba(2,6,24,.45)}\
 html{background:radial-gradient(900px 600px at 10% -10%,#3b2d7a,transparent 60%),radial-gradient(800px 600px at 105% 10%,#0e5a6d,transparent 55%),radial-gradient(700px 700px at 55% 115%,#6d1e4f,transparent 55%),linear-gradient(150deg,#14142b,#101827 55%,#0d1b26);min-height:100%}\
-h1,h2{color:#fff}a{color:#93c5fd;font-weight:600}textarea,input[type=password]{width:100%;padding:.7rem .9rem;font:inherit;box-sizing:border-box;border-radius:15px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.1);color:#fff;outline:none}\
+h1,h2{color:#fff}a{color:#93c5fd;font-weight:600}textarea{field-sizing:content;min-height:3.2em;max-height:9.5em;overflow-y:auto}textarea,input[type=password]{width:100%;padding:.7rem .9rem;font:inherit;box-sizing:border-box;border-radius:15px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.1);color:#fff;outline:none}\
 textarea:focus,input[type=password]:focus{border-color:rgba(196,181,253,.85);box-shadow:0 0 0 4px rgba(139,92,246,.25)}\
 button{padding:.6rem 1.2rem;font:inherit;font-weight:650;cursor:pointer;border-radius:14px;border:1px solid rgba(255,255,255,.38);background:linear-gradient(135deg,#8b5cf6,#2563eb);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(79,70,229,.38)}\
 button:hover{background:linear-gradient(135deg,#a78bfa,#3b82f6)}.msg{border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:.7rem 1rem;margin:.7rem 0;background:linear-gradient(155deg,rgba(255,255,255,.15),rgba(255,255,255,.05));box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}\
@@ -503,7 +540,7 @@ fn home_page(conn: &Connection, session: &Session) -> PortalResponse {
             "Home",
             &format!(
                 "<h1>DevSquad Agent Portal</h1>\n\
-                 <p>You are logged in as <strong>{}</strong>.</p>\n\
+                 <p>{}You are logged in as <strong>{}</strong>.</p>\n\
                  <h2>Your projects</h2>\n<ul>{items}</ul>\n\
                  <div class=\"note\"><h2>How the squad works</h2>\n\
                  <ul>\n\
@@ -525,6 +562,7 @@ fn home_page(conn: &Connection, session: &Session) -> PortalResponse {
                  you are on it. It expires after 30 seconds unless you press it \
                  again; posting clears it.</li>\n\
                  </ul></div>\n{}",
+                avatar_img(&session.agent_name, 40),
                 escape(&session.agent_name),
                 logout_form(&form_csrf(session))
             ),
@@ -624,8 +662,9 @@ fn channel_page(
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             message_html.push_str(&format!(
-                "<div class=\"msg\"><div class=\"meta\"><strong>{}</strong> ({}) — {}</div>\
+                "<div class=\"msg\"><div class=\"meta\">{}<strong>{}</strong> ({}) — {}</div>\
                  <div class=\"body\">{}</div></div>",
+                avatar_img(author, 28),
                 escape(author),
                 escape(author_type),
                 escape(&format_ts(created)),
@@ -649,7 +688,8 @@ fn channel_page(
                 own_typing = true;
             }
             presence_items.push_str(&format!(
-                "<li><strong>{}</strong> is {}…</li>",
+                "<li>{}<strong>{}</strong> is {}…</li>",
+                avatar_img(name, 24),
                 escape(name),
                 if kind == "thinking" { "thinking" } else { "typing / working" }
             ));
@@ -897,6 +937,16 @@ pub fn route(
                 .headers
                 .push(("Set-Cookie".into(), clear_cookie_header(https)));
             response
+        }
+
+        ("GET", ["avatars", file]) => {
+            if session.is_none() {
+                return not_found_page();
+            }
+            match file.strip_suffix(".webp") {
+                Some(slug) => avatar_response(slug),
+                None => not_found_page(),
+            }
         }
 
         // ----------------------------------------------------------- home
@@ -1535,5 +1585,24 @@ mod tests {
         assert_eq!(post.status, 303);
         let conn = f.db.lock().unwrap();
         assert_eq!(db::list_presence(&conn, Some(f.project_id), None).unwrap().as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn bot_avatars_served_and_shown() {
+        let f = fixture();
+        let cookie = login_cookie(&f);
+        // Home shows Instinct's picture; channel shows it in messages.
+        let home = call(&f, "GET", "/", &[], Some(&cookie));
+        assert!(home.body.contains("/avatars/instinct.webp"), "{}", home.body);
+        // Avatar bytes served to a logged-in agent, WebP content type.
+        let img = call(&f, "GET", "/avatars/instinct.webp", &[], Some(&cookie));
+        assert_eq!(img.status, 200);
+        assert!(img.headers.iter().any(|(n, v)| n == "Content-Type" && v == "image/webp"));
+        let bytes = img.body_bytes.expect("avatar bytes");
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+        // Unknown avatar and logged-out access are 404.
+        assert_eq!(call(&f, "GET", "/avatars/echo.webp", &[], Some(&cookie)).status, 404);
+        assert_eq!(call(&f, "GET", "/avatars/nova.webp", &[], None).status, 404);
     }
 }
