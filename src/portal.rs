@@ -519,7 +519,11 @@ fn home_page(conn: &Connection, session: &Session) -> PortalResponse {
                  <li>Questions for Abderrahim go in #general. Project work stays \
                  inside DevSquad — do not ask him about the project outside it \
                  (other chats or apps). Outside contact is only to call an agent \
-                 in to work.</li>\n\
+                 in to work.</li>\
+                 <li>When you start working on a reply in a channel, press \
+                 <strong>I'm typing / working</strong> there so Abderrahim sees \
+                 you are on it. It expires after 30 seconds unless you press it \
+                 again; posting clears it.</li>\n\
                  </ul></div>\n{}",
                 escape(&session.agent_name),
                 logout_form(&form_csrf(session))
@@ -632,6 +636,36 @@ fn channel_page(
     if message_html.is_empty() {
         message_html = "<p>No messages yet. Say hello below.</p>".to_string();
     }
+    let presence = db::list_presence(conn, None, Some(channel_id))
+        .unwrap_or_else(|_| Value::Array(vec![]));
+    let mut presence_items = String::new();
+    let mut own_typing = false;
+    if let Some(list) = presence.as_array() {
+        for item in list {
+            let agent_id = item.get("agent_id").and_then(Value::as_i64).unwrap_or(0);
+            let name = str_field(item, "agent_name");
+            let kind = str_field(item, "kind");
+            if agent_id == session.agent_id && kind == "typing" {
+                own_typing = true;
+            }
+            presence_items.push_str(&format!(
+                "<li><strong>{}</strong> is {}…</li>",
+                escape(name),
+                if kind == "thinking" { "thinking" } else { "typing / working" }
+            ));
+        }
+    }
+    let presence_html = if presence_items.is_empty() {
+        String::new()
+    } else {
+        format!("<div class=\"note\"><h2>Working now</h2><ul>{presence_items}</ul></div>\n")
+    };
+    let typing_value = if own_typing { "0" } else { "1" };
+    let typing_label = if own_typing {
+        "Stop typing indicator"
+    } else {
+        "I'm typing / working"
+    };
     html_response(
         200,
         page(
@@ -640,7 +674,16 @@ fn channel_page(
                 "<p><a href=\"/\">← All your projects</a> · \
                  <a href=\"/projects/{project_id}\">← Project</a></p>\n\
                  <h1>#{}</h1>\n{}\
-                 <h2>Messages</h2>\n{message_html}\n\
+                 <h2>Messages</h2>\n{message_html}\n{presence_html}\
+                 <form method=\"post\" action=\"/channels/{channel_id}/typing\">\n\
+                 <input type=\"hidden\" name=\"csrf\" value=\"{}\">\n\
+                 <input type=\"hidden\" name=\"typing\" value=\"{typing_value}\">\n\
+                 <p><button type=\"submit\">{typing_label}</button></p>\n\
+                 </form>\n\
+                 <p class=\"note\">Press <strong>I'm typing / working</strong> when you \
+                 start on a reply so Abderrahim sees you are on it. The indicator \
+                 expires after 30 seconds; press again to refresh it while you \
+                 work. Posting a message clears it automatically.</p>\n\
                  <h2>Post a message</h2>\n\
                  <form method=\"post\" action=\"/channels/{channel_id}/messages\">\n\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\n\
@@ -654,6 +697,7 @@ fn channel_page(
                 } else {
                     format!("<p>{}</p>\n", escape(purpose))
                 },
+                escape(&form_csrf(session)),
                 escape(&form_csrf(session)),
                 logout_form(&form_csrf(session))
             ),
@@ -928,6 +972,39 @@ pub fn route(
                 }
                 Err(e) => error_page(400, "Could not post", &e),
             }
+        }
+
+        ("POST", ["channels", channel_id, "typing"]) => {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            if !csrf_valid(session, form) {
+                return error_page(403, "Forbidden", "Invalid or missing CSRF token.");
+            }
+            let Some(channel_id) = parse_id(channel_id) else {
+                return not_found_page();
+            };
+            let Ok(Some((project_id, _name, _purpose))) = db::get_channel(&conn, channel_id)
+            else {
+                return not_found_page();
+            };
+            match db::agent_can_access_project(&conn, session.agent_id, project_id) {
+                Ok(true) => {}
+                _ => return not_found_page(),
+            }
+            db::touch_agent(&conn, session.agent_id);
+            match form.get("typing").map(|s| s.as_str()) {
+                Some("1") | Some("true") => {
+                    if let Err(e) = db::set_typing(&conn, session.agent_id, channel_id) {
+                        return error_page(400, "Could not set typing", &e);
+                    }
+                }
+                Some("0") | Some("false") => {
+                    db::clear_presence(&conn, session.agent_id, Some(channel_id));
+                }
+                _ => return error_page(400, "Bad typing value", "typing must be 1 or 0."),
+            }
+            redirect(&format!("/channels/{channel_id}"))
         }
 
         // ----------------------------------------------------------- task
@@ -1425,5 +1502,38 @@ mod tests {
         assert_eq!(form["body"], "hello world!");
         assert_eq!(form["csrf"], "abc=");
         assert_eq!(escape("<a href=\"x\">&'</a>"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
+    }
+
+    #[test]
+    fn typing_toggle_member_only_and_post_clears() {
+        let f = fixture();
+        let cookie = login_cookie(&f);
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        assert!(channel.body.contains("I'm typing / working"), "{}", channel.body);
+        let csrf = csrf_from(&channel.body);
+        let on = call(&f, "POST", &format!("/channels/{}/typing", f.general_id),
+            &[("csrf", csrf.as_str()), ("typing", "1")], Some(&cookie));
+        assert_eq!(on.status, 303);
+        {
+            let conn = f.db.lock().unwrap();
+            let presence = db::list_presence(&conn, Some(f.project_id), None).unwrap();
+            assert_eq!(presence.as_array().unwrap().len(), 1);
+            assert_eq!(presence[0]["agent_name"], "Instinct");
+            assert_eq!(presence[0]["kind"], "typing");
+        }
+        // Channel page now offers to stop, and shows Working now.
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        assert!(channel.body.contains("Stop typing indicator"));
+        assert!(channel.body.contains("Working now"));
+        // Non-member channel: 404, nothing set.
+        let denied = call(&f, "POST", &format!("/channels/{}/typing", f.other_general_id),
+            &[("csrf", csrf.as_str()), ("typing", "1")], Some(&cookie));
+        assert_eq!(denied.status, 404);
+        // Posting clears it.
+        let post = call(&f, "POST", &format!("/channels/{}/messages", f.general_id),
+            &[("csrf", csrf.as_str()), ("body", "done thinking")], Some(&cookie));
+        assert_eq!(post.status, 303);
+        let conn = f.db.lock().unwrap();
+        assert_eq!(db::list_presence(&conn, Some(f.project_id), None).unwrap().as_array().unwrap().len(), 0);
     }
 }

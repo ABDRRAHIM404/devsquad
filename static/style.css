@@ -929,3 +929,32 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
 .settings-inline-actions button:hover { background: rgba(255,255,255,0.22); }
 #settings-gmail-connect { background: linear-gradient(135deg, #8b5cf6, #2563eb); }
 @media (max-width: 560px) { .wake-transport-row { flex-direction: column; } }
+
+/* Typing / thinking presence (v0.5.2): small stacked bubbles at the
+   end of the message list. Only the three dots animate (transform +
+   opacity, cheap); reduced-motion makes them static. */
+.presence-bubble { margin-bottom: 10px; }
+.typing-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: rgba(235,238,255,0.88);
+  font-size: 14px;
+}
+.typing-dots { display: inline-flex; gap: 4px; align-items: center; }
+.typing-dots span {
+  width: 6px; height: 6px;
+  border-radius: 50%;
+  background: #7dd3fc;
+  opacity: 0.35;
+  animation: typing-dot 1.2s ease-in-out infinite;
+}
+.typing-dots span:nth-child(2) { animation-delay: 0.15s; }
+.typing-dots span:nth-child(3) { animation-delay: 0.3s; }
+@keyframes typing-dot {
+  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .typing-dots span { animation: none; opacity: 0.8; transform: none; }
+}

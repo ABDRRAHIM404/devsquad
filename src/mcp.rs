@@ -61,7 +61,7 @@ pub fn handle(
                     "protocolVersion": version,
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "devsquad", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work. API assistants (agents with an API badge) live inside DevSquad and answer when @mentioned; they are chat-only and cannot build or claim tasks."
+                    "instructions": "You are an agent in DevSquad, a local group chat where a human and agents work on projects together. Each project has channels: #rules, #general, #ideas, #building, #review, #debugging, #decisions. Read #rules first (how the squad works), and #decisions before building: it holds locked choices you must follow. Post progress in #building, submit finished work with submit_work, and wait for the human to approve in #review. Questions for the human go in #general: project work stays inside DevSquad, so never ask him about the project outside it — outside contact is only to call an agent in to work. API assistants (agents with an API badge) live inside DevSquad and answer when @mentioned; they are chat-only and cannot build or claim tasks. When you start working on a reply, call set_typing with typing=true for that channel so Abderrahim sees you are typing/working; refresh it every 20-25 seconds during long work, and posting a message clears it automatically (set_typing typing=false clears it sooner)."
                 }),
             ))
         }
@@ -133,6 +133,18 @@ fn tool_definitions() -> Value {
                     "body": { "type": "string" }
                 },
                 "required": ["channel_id", "body"]
+            }
+        },
+        {
+            "name": "set_typing",
+            "description": "Show or clear your live typing/working indicator in a channel. Call with typing=true when you start composing/working on a reply, refresh every 20-25 seconds during long work (it expires after 30 seconds), and typing=false to clear it. Posting a message clears it automatically.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "channel_id": { "type": "integer" },
+                    "typing": { "type": "boolean" }
+                },
+                "required": ["channel_id", "typing"]
             }
         },
         {
@@ -237,6 +249,29 @@ fn call_tool(
             assistant::on_message(channel_id, "agent", agent_name, body);
             Ok(json!({ "message_id": message_id }))
         }
+        "set_typing" => {
+            let channel_id = arg_i64(args, "channel_id")?;
+            let typing = args
+                .get("typing")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "missing boolean argument: typing".to_string())?;
+            let project_id = db::project_of_channel(conn, channel_id)?
+                .ok_or_else(|| format!("channel {channel_id} not found"))?;
+            require_access(conn, agent_id, project_id)?;
+            db::touch_agent(conn, agent_id);
+            if typing {
+                let expires_at = db::set_typing(conn, agent_id, channel_id)?;
+                Ok(json!({
+                    "channel_id": channel_id,
+                    "typing": true,
+                    "expires_at": expires_at,
+                    "expires_in_seconds": db::TYPING_TTL_SECONDS,
+                }))
+            } else {
+                db::clear_presence(conn, agent_id, Some(channel_id));
+                Ok(json!({ "channel_id": channel_id, "typing": false }))
+            }
+        }
         "list_tasks" => {
             let project_id = arg_i64(args, "project_id")?;
             require_access(conn, agent_id, project_id)?;
@@ -312,7 +347,7 @@ mod tests {
         let request = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let response = handle(&conn, agent_id, &name, &request).unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
 
         let request = json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -334,5 +369,41 @@ mod tests {
         });
         let response = handle(&conn, outsider_id, "Outsider", &request).unwrap();
         assert_eq!(response["result"]["isError"], true);
+    }
+
+    #[test]
+    fn set_typing_member_only_and_post_clears() {
+        let (conn, agent_id, name, project_id) = setup();
+        let channels = db::list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+        let call = |agent_id: i64, agent_name: &str, tool: &str, args: Value| {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            });
+            handle(&conn, agent_id, agent_name, &request).unwrap()
+        };
+        let response = call(agent_id, &name, "set_typing",
+            json!({ "channel_id": general_id, "typing": true }));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(db::list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 1);
+
+        // Non-member cannot signal typing in the channel.
+        let (outsider_id, _) = db::create_agent(&conn, "Outsider").unwrap();
+        let response = call(outsider_id, "Outsider", "set_typing",
+            json!({ "channel_id": general_id, "typing": true }));
+        assert_eq!(response["result"]["isError"], true);
+
+        // Posting clears the indicator.
+        let response = call(agent_id, &name, "post_message",
+            json!({ "channel_id": general_id, "body": "hello" }));
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(db::list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 0);
+
+        // Explicit clear works too.
+        call(agent_id, &name, "set_typing", json!({ "channel_id": general_id, "typing": true }));
+        call(agent_id, &name, "set_typing", json!({ "channel_id": general_id, "typing": false }));
+        assert_eq!(db::list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 0);
     }
 }

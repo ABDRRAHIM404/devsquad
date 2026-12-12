@@ -696,6 +696,17 @@ fn route(
             }
         }
 
+        // Live typing/thinking presence for the open project.
+        (Method::Get, ["api", "projects", project_id, "presence"]) => {
+            let Some(project_id) = parse_id(project_id) else {
+                return json_err(400, "bad project id");
+            };
+            match db::list_presence(&conn, Some(project_id), None) {
+                Ok(presence) => json_ok(presence),
+                Err(e) => json_err(500, &e),
+            }
+        }
+
         // ------------------------------------------------------- messages
         (Method::Get, ["api", "channels", channel_id, "messages"]) => {
             let Some(channel_id) = parse_id(channel_id) else {

@@ -119,6 +119,18 @@ pub fn init(conn: &Connection) -> DbResult<()> {
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
+
+        -- Live typing/thinking presence (v0.5.2). One row per agent:
+        -- which channel they are working in, since when, and when the
+        -- indicator expires if they never post or clear it. This is
+        -- ephemeral UI state, not chat history.
+        CREATE TABLE IF NOT EXISTS agent_presence (
+            agent_id   INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+            channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+            kind       TEXT NOT NULL, -- 'typing' or 'thinking'
+            started_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL
+        );
         ",
     )
     .map_err(err)?;
@@ -145,8 +157,9 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     ] {
         ensure_column(conn, "agents", column, definition)?;
     }
-    // A crash mid-reply must not leave an agent "thinking" forever.
+    // A crash/restart must not leave stale presence behind.
     let _ = conn.execute("UPDATE agents SET api_status = '' WHERE api_status != ''", []);
+    let _ = conn.execute("DELETE FROM agent_presence", []);
     // Migration (v0.3.4, extended v0.3.5): every existing project gets
     // a #rules channel with the how-we-work message, exactly once, and
     // projects seeded before v0.3.5 get the questions rule appended
@@ -685,7 +698,11 @@ pub fn post_message(
         params![channel_id, author_type, author_name, body, now()],
     )
     .map_err(err)?;
-    Ok(conn.last_insert_rowid())
+    let message_id = conn.last_insert_rowid();
+    if author_type == "agent" {
+        clear_presence_by_name(conn, channel_id, author_name);
+    }
+    Ok(message_id)
 }
 
 pub fn list_messages(
@@ -720,6 +737,130 @@ pub fn list_messages(
         out.push(row.map_err(err)?);
     }
     out.reverse(); // oldest first, like a chat
+    Ok(Value::Array(out))
+}
+
+
+// --------------------------------------------------------------- presence
+
+/// External agents refresh typing at least this often; without a
+/// refresh (or a post) the indicator disappears on its own.
+pub const TYPING_TTL_SECONDS: i64 = 30;
+/// API replies time out at 120s; a little headroom covers queueing
+/// and context building without leaving a stuck bubble forever.
+pub const THINKING_TTL_SECONDS: i64 = 180;
+
+fn prune_presence(conn: &Connection) {
+    let _ = conn.execute(
+        "DELETE FROM agent_presence WHERE expires_at <= ?1",
+        params![now()],
+    );
+}
+
+/// Set/refresh one agent's live presence in a channel. Refreshing the
+/// same kind in the same channel preserves `started_at`, so elapsed
+/// counters keep counting from the real start.
+pub fn set_presence(
+    conn: &Connection,
+    agent_id: i64,
+    channel_id: i64,
+    kind: &str,
+    ttl_seconds: i64,
+) -> DbResult<i64> {
+    if !matches!(kind, "typing" | "thinking") {
+        return Err("presence kind must be typing or thinking".into());
+    }
+    let started = now();
+    let expires = started + ttl_seconds.max(1);
+    conn.execute(
+        "INSERT INTO agent_presence (agent_id, channel_id, kind, started_at, expires_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(agent_id) DO UPDATE SET
+            channel_id = excluded.channel_id,
+            kind = excluded.kind,
+            started_at = CASE
+                WHEN agent_presence.channel_id = excluded.channel_id
+                 AND agent_presence.kind = excluded.kind
+                 AND agent_presence.expires_at > ?4
+                THEN agent_presence.started_at ELSE excluded.started_at END,
+            expires_at = excluded.expires_at",
+        params![agent_id, channel_id, kind, started, expires],
+    )
+    .map_err(err)?;
+    Ok(expires)
+}
+
+pub fn set_typing(conn: &Connection, agent_id: i64, channel_id: i64) -> DbResult<i64> {
+    set_presence(conn, agent_id, channel_id, "typing", TYPING_TTL_SECONDS)
+}
+
+pub fn set_thinking(conn: &Connection, agent_id: i64, channel_id: i64) -> DbResult<i64> {
+    set_presence(conn, agent_id, channel_id, "thinking", THINKING_TTL_SECONDS)
+}
+
+pub fn clear_presence(conn: &Connection, agent_id: i64, channel_id: Option<i64>) {
+    match channel_id {
+        Some(channel_id) => {
+            let _ = conn.execute(
+                "DELETE FROM agent_presence WHERE agent_id = ?1 AND channel_id = ?2",
+                params![agent_id, channel_id],
+            );
+        }
+        None => {
+            let _ = conn.execute(
+                "DELETE FROM agent_presence WHERE agent_id = ?1",
+                params![agent_id],
+            );
+        }
+    }
+}
+
+fn clear_presence_by_name(conn: &Connection, channel_id: i64, agent_name: &str) {
+    let _ = conn.execute(
+        "DELETE FROM agent_presence
+         WHERE channel_id = ?1
+           AND agent_id = (SELECT id FROM agents WHERE name = ?2)",
+        params![channel_id, agent_name],
+    );
+}
+
+/// Active presence rows for a project (admin UI) or one channel
+/// (portal), oldest first so stacked bubbles keep a stable order.
+pub fn list_presence(
+    conn: &Connection,
+    project_id: Option<i64>,
+    channel_id: Option<i64>,
+) -> DbResult<Value> {
+    prune_presence(conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.agent_id, a.name, a.kind, p.channel_id, p.kind,
+                    p.started_at, p.expires_at
+             FROM agent_presence p
+             JOIN agents a ON a.id = p.agent_id
+             JOIN channels c ON c.id = p.channel_id
+             WHERE (?1 IS NULL OR c.project_id = ?1)
+               AND (?2 IS NULL OR p.channel_id = ?2)
+             ORDER BY p.started_at, p.agent_id",
+        )
+        .map_err(err)?;
+    let rows = stmt
+        .query_map(params![project_id, channel_id], |row| {
+            Ok(json!({
+                "agent_id": row.get::<_, i64>(0)?,
+                "agent_name": row.get::<_, String>(1)?,
+                "agent_kind": row.get::<_, String>(2)?,
+                "channel_id": row.get::<_, i64>(3)?,
+                "kind": row.get::<_, String>(4)?,
+                "started_at": row.get::<_, i64>(5)?,
+                "expires_at": row.get::<_, i64>(6)?,
+            }))
+        })
+        .map_err(err)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(err)?);
+    }
     Ok(Value::Array(out))
 }
 
@@ -1038,19 +1179,40 @@ pub fn set_api_status(conn: &Connection, agent_id: i64, status: &str) {
 /// base URL, thinking state and a masked key hint — NEVER the key
 /// itself.
 pub fn list_agents(conn: &Connection, project_id: i64) -> DbResult<Value> {
+    prune_presence(conn);
     let mut stmt = conn
         .prepare(
             "SELECT a.id, a.name, a.last_seen_at,
                     EXISTS(SELECT 1 FROM project_agents pa
                            WHERE pa.agent_id = a.id AND pa.project_id = ?1),
                     a.kind, a.api_base_url, a.api_model, a.api_key, a.api_status,
-                    a.wake_email, a.last_woken_at
-             FROM agents a ORDER BY a.id",
+                    a.wake_email, a.last_woken_at,
+                    p.channel_id, p.kind, p.started_at, p.expires_at
+             FROM agents a
+             LEFT JOIN agent_presence p ON p.agent_id = a.id
+             ORDER BY a.id",
         )
         .map_err(err)?;
     let rows = stmt
         .query_map(params![project_id], |row| {
             let key = row.get::<_, String>(7)?;
+            let presence_kind = row.get::<_, Option<String>>(12)?;
+            let presence = match (
+                row.get::<_, Option<i64>>(11)?,
+                presence_kind.clone(),
+                row.get::<_, Option<i64>>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+            ) {
+                (Some(channel_id), Some(kind), Some(started_at), Some(expires_at)) => {
+                    json!({
+                        "channel_id": channel_id,
+                        "kind": kind,
+                        "started_at": started_at,
+                        "expires_at": expires_at,
+                    })
+                }
+                _ => Value::Null,
+            };
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "name": row.get::<_, String>(1)?,
@@ -1061,7 +1223,10 @@ pub fn list_agents(conn: &Connection, project_id: i64) -> DbResult<Value> {
                 "api_model": row.get::<_, String>(6)?,
                 "has_key": !key.is_empty(),
                 "key_hint": key_hint(&key),
-                "thinking": row.get::<_, String>(8)? == "thinking",
+                "thinking": row.get::<_, String>(8)? == "thinking"
+                    || presence_kind.as_deref() == Some("thinking"),
+                "typing": presence_kind.as_deref() == Some("typing"),
+                "presence": presence,
                 "wake_email": row.get::<_, String>(9)?,
                 "last_woken_at": row.get::<_, Option<i64>>(10)?,
             }))
@@ -1949,4 +2114,55 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn presence_lifecycle_expiry_refresh_and_post_clears() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let (astro_id, _) = create_agent(&conn, "Astro").unwrap();
+        let nova_id = create_api_agent(&conn, "Nova", "https://x.example/v1", "m", "k1234").unwrap();
+        add_agent_to_project(&conn, project_id, astro_id).unwrap();
+        add_agent_to_project(&conn, project_id, nova_id).unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general_id = channels.as_array().unwrap().iter()
+            .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+
+        // Typing + thinking stack, with channel and start time.
+        set_typing(&conn, astro_id, general_id).unwrap();
+        set_thinking(&conn, nova_id, general_id).unwrap();
+        let presence = list_presence(&conn, Some(project_id), None).unwrap();
+        assert_eq!(presence.as_array().unwrap().len(), 2);
+        assert_eq!(presence[0]["agent_name"], "Astro");
+        assert_eq!(presence[0]["kind"], "typing");
+        assert_eq!(presence[0]["channel_id"], general_id);
+        assert!(presence[0]["started_at"].as_i64().unwrap() > 0);
+        assert_eq!(presence[1]["kind"], "thinking");
+
+        // Refresh preserves started_at; agent cards expose presence.
+        let started = presence[0]["started_at"].as_i64().unwrap();
+        conn.execute(
+            "UPDATE agent_presence SET started_at = ?1 WHERE agent_id = ?2",
+            params![started - 10, astro_id],
+        ).unwrap();
+        set_typing(&conn, astro_id, general_id).unwrap();
+        let agents = list_agents(&conn, project_id).unwrap();
+        let astro = agents.as_array().unwrap().iter().find(|a| a["name"] == "Astro").unwrap();
+        assert_eq!(astro["typing"], true);
+        assert_eq!(astro["presence"]["started_at"], started - 10);
+        let nova = agents.as_array().unwrap().iter().find(|a| a["name"] == "Nova").unwrap();
+        assert_eq!(nova["thinking"], true);
+
+        // Posting clears only the poster's presence in that channel.
+        post_message(&conn, general_id, "agent", "Astro", "done").unwrap();
+        let presence = list_presence(&conn, Some(project_id), None).unwrap();
+        assert_eq!(presence.as_array().unwrap().len(), 1);
+        assert_eq!(presence[0]["agent_name"], "Nova");
+
+        // Expired rows are pruned on read.
+        conn.execute(
+            "UPDATE agent_presence SET expires_at = ?1 WHERE agent_id = ?2",
+            params![now() - 1, nova_id],
+        ).unwrap();
+        assert_eq!(list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(), 0);
+    }
 }

@@ -506,6 +506,13 @@ fn launch(
         state.last_started = Some(Instant::now() + wait);
         wait
     };
+    // Show the thinking bubble immediately, including any short
+    // minimum-interval wait before the API call itself starts.
+    if let Ok(conn) = db.lock() {
+        let _ = db::set_thinking(&conn, agent.id, channel_id);
+        db::set_api_status(&conn, agent.id, "thinking");
+        db::touch_agent(&conn, agent.id);
+    }
     let db = SharedDb::clone(db);
     let sender = sender.clone();
     std::thread::spawn(move || {
@@ -527,8 +534,12 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
         };
         // The agent may have been deleted after the mention.
         if db::get_api_agent(&conn, agent.id).ok().flatten().is_none() {
+            db::clear_presence(&conn, agent.id, Some(channel_id));
+            db::set_api_status(&conn, agent.id, "");
             return;
         }
+        // Refresh expiry without resetting started_at (same channel/kind).
+        let _ = db::set_thinking(&conn, agent.id, channel_id);
         db::set_api_status(&conn, agent.id, "thinking");
         db::touch_agent(&conn, agent.id);
         let messages = build_messages(&conn, agent, channel_id);
@@ -554,6 +565,9 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
             let _ = db::post_message(&conn, channel_id, "agent", &agent.name, &body);
             db::touch_agent(&conn, agent.id);
         }
+        // post_message already clears presence; clear again for the
+        // deleted-agent / failed-post paths so no bubble can stick.
+        db::clear_presence(&conn, agent.id, Some(channel_id));
         db::set_api_status(&conn, agent.id, "");
     }
 }
@@ -590,6 +604,14 @@ mod tests {
     /// A one-shot mock OpenAI server. Returns (base_url, receiver of
     /// the raw request). Responds with `status` and `json_body`.
     fn mock_api(status: u16, json_body: &str) -> (String, std::sync::mpsc::Receiver<String>) {
+        mock_api_delayed(status, json_body, Duration::ZERO)
+    }
+
+    fn mock_api_delayed(
+        status: u16,
+        json_body: &str,
+        delay: Duration,
+    ) -> (String, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let body = json_body.to_string();
@@ -619,6 +641,9 @@ mod tests {
                     }
                 }
                 let _ = tx.send(request);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
                 let response = format!(
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -830,6 +855,74 @@ mod tests {
                 if list.len() >= 2 {
                     assert_eq!(list[1]["author_name"], "Nova");
                     assert_eq!(list[1]["body"], "Nova reporting in!");
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "reply never arrived");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn thinking_presence_visible_during_delayed_reply_then_clears() {
+        let (base, _rx) = mock_api_delayed(
+            200,
+            r#"{"choices":[{"message":{"content":"Slow hello!"}}]}"#,
+            Duration::from_millis(900),
+        );
+        let shared = test_shared_db();
+        let (project_id, general_id) = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "Demo", "").unwrap();
+            let nova = db::create_api_agent(&conn, "Nova", &base, "mock-model", "nvapi-x1234").unwrap();
+            db::add_agent_to_project(&conn, project_id, nova).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            let general_id = channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+            db::post_message(&conn, general_id, "human", "You", "@Nova hello").unwrap();
+            (project_id, general_id)
+        };
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: "@Nova hello".to_string(),
+        }).unwrap();
+
+        // While the mock is still "generating", presence is visible
+        // with channel + started_at, and the card says thinking.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            {
+                let conn = shared.lock().unwrap();
+                let presence = db::list_presence(&conn, Some(project_id), None).unwrap();
+                if presence.as_array().unwrap().len() == 1 {
+                    assert_eq!(presence[0]["agent_name"], "Nova");
+                    assert_eq!(presence[0]["kind"], "thinking");
+                    assert_eq!(presence[0]["channel_id"], general_id);
+                    assert!(presence[0]["started_at"].as_i64().unwrap() > 0);
+                    let agents = db::list_agents(&conn, project_id).unwrap();
+                    assert_eq!(agents[0]["thinking"], true);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "thinking presence never appeared");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Reply lands and presence clears.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            {
+                let conn = shared.lock().unwrap();
+                let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
+                if messages.as_array().unwrap().len() >= 2 {
+                    assert_eq!(messages[1]["body"], "Slow hello!");
+                    assert_eq!(
+                        db::list_presence(&conn, Some(project_id), None).unwrap().as_array().unwrap().len(),
+                        0
+                    );
                     break;
                 }
             }

@@ -18,6 +18,8 @@ const state = {
   unreadByChannel: {}, // channel_id -> unread count (current project)
   unreadByAgent: {}, // agent name -> unread count (latest-author attribution)
   totalUnread: 0,
+  presence: [], // live typing/thinking rows for the open project
+  presenceSignature: "",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -562,6 +564,9 @@ async function openProject(projectId) {
   state.tasksSignature = "";
   state.agentsSignature = "";
   state.channelsSignature = "";
+  state.presence = [];
+  state.presenceSignature = "";
+  renderPresence();
   renderProjects();
   // Agents first, so message mentions can be coloured right away.
   await Promise.all([loadAgents(), loadTasks()]);
@@ -652,7 +657,8 @@ async function openChannel(channelId) {
   input.disabled = false;
   $("message-form").querySelector("button").disabled = false;
   closeMentionDropdown();
-  await loadMessages(true);
+  await Promise.all([loadMessages(true), loadPresence().catch(() => {})]);
+  renderPresence();
   // Opening a channel reads it: clear its badge (and agent dots).
   markChannelRead(state.channels.find((c) => c.id === channelId));
   const agentUnreadBefore = JSON.stringify(state.unreadByAgent);
@@ -747,6 +753,7 @@ async function loadMessages(force = false, ownSend = false) {
     }
     state.renderedChannelId = channelId;
     state.lastRenderedMessageId = messages.length ? messages[messages.length - 1].id : 0;
+    renderPresence();
     scrollToBottom(false);
     return;
   }
@@ -756,6 +763,7 @@ async function loadMessages(force = false, ownSend = false) {
   const wasNearBottom = nearBottom();
   messagesBox.querySelector(".empty-note")?.remove();
   for (const message of fresh) messagesBox.appendChild(messageNode(message, true));
+  renderPresence(); // keep typing bubbles after the newest message
   state.lastRenderedMessageId = fresh[fresh.length - 1].id;
   if (wasNearBottom || ownSend) {
     scrollToBottom(true);
@@ -778,12 +786,81 @@ $("message-form").onsubmit = async (event) => {
     });
     await loadMessages(false, true);
     await refreshChannels(); // own message never counts as unread
+    // Catch an API assistant's thinking bubble quickly, then the
+    // faster presence poll cadence takes over while it works.
+    setTimeout(() => { loadPresence().catch(() => {}); loadAgents().catch(() => {}); }, 700);
   } catch (error) {
     input.value = body;
     showToast(error.message);
   }
   input.focus();
 };
+
+
+// ------------------------------------------------- typing / thinking presence
+// API assistants show "thinking", external agents signal "typing"
+// via MCP set_typing or the portal button. Rows expire server-side;
+// the elapsed counter ticks locally with no extra requests.
+function presenceElapsedText(startedAt) {
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - startedAt));
+  return `${seconds}s`;
+}
+
+function renderPresence() {
+  if (!messagesBox) return;
+  const wasNearBottom = nearBottom();
+  const hadBubbles = !!messagesBox.querySelector(".presence-bubble");
+  messagesBox.querySelectorAll(".presence-bubble").forEach((node) => node.remove());
+  const rows = state.presence.filter((row) => row.channel_id === state.channelId);
+  for (const row of rows) {
+    const profile = profileFor(row.agent_name, "agent");
+    const verb = row.kind === "thinking" ? "is thinking" : "is typing";
+    const div = document.createElement("div");
+    div.className = "message presence-bubble";
+    div.setAttribute("role", "status");
+    div.setAttribute("aria-label", `${row.agent_name} ${verb}`);
+    div.innerHTML = `
+      ${avatarHtml(row.agent_name, "agent", true)}
+      <div class="bubble-wrap">
+        <div class="meta">
+          <span class="author clickable" style="color:${profile.text}"
+            data-mention="${escapeAttr(row.agent_name)}"
+            title="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</span>
+          <span class="time presence-elapsed" data-started-at="${row.started_at}">${presenceElapsedText(row.started_at)}</span>
+        </div>
+        <div class="bubble typing-bubble">
+          <span>${escapeHtml(row.agent_name)} ${verb}</span>
+          <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        </div>
+      </div>`;
+    messagesBox.appendChild(div);
+  }
+  // No scroll steal: only follow when already near the bottom.
+  if (rows.length > 0 && wasNearBottom) scrollToBottom(false);
+  else if (rows.length === 0 && hadBubbles && wasNearBottom) scrollToBottom(false);
+}
+
+async function loadPresence() {
+  if (!state.projectId) return;
+  const projectId = state.projectId;
+  const presence = await api(`/api/projects/${projectId}/presence`);
+  if (projectId !== state.projectId) return;
+  const signature = JSON.stringify(presence);
+  if (signature === state.presenceSignature) return;
+  state.presenceSignature = signature;
+  state.presence = presence;
+  renderPresence();
+  state.agentsSignature = ""; // card thinking/typing text may change
+  renderAgents();
+}
+
+// Tick elapsed counters locally; no network, paused while hidden.
+setInterval(() => {
+  if (document.hidden || state.presence.length === 0) return;
+  for (const node of messagesBox.querySelectorAll(".presence-elapsed")) {
+    node.textContent = presenceElapsedText(Number(node.dataset.startedAt) || 0);
+  }
+}, 1000);
 
 // ------------------------------------------------------------- @mentions
 
@@ -1074,7 +1151,8 @@ function renderAgents() {
   // text and this agent's unread count).
   const signature = JSON.stringify(agents.map((a) => [
     a.id, a.name, a.member, statusOf(a.last_seen_at), lastSeenText(a.last_seen_at),
-    state.unreadByAgent[a.name] || 0, a.kind, a.api_model, a.thinking,
+    state.unreadByAgent[a.name] || 0, a.kind, a.api_model, a.thinking, a.typing,
+    a.presence?.channel_id, a.presence?.kind, a.presence?.started_at,
     a.wake_email, a.last_woken_at,
   ]));
   if (signature === state.agentsSignature) return;
@@ -1096,20 +1174,22 @@ function renderAgents() {
     const method = wakeMethodOf(agent);
     const seenText = (agent.thinking
       ? "thinking…"
-      : isApi
+      : agent.typing
+        ? "typing / working…"
+        : isApi
         ? `API assistant · ${agent.api_model || ""}`
         : lastSeenText(agent.last_seen_at))
       + wokenText(agent.last_woken_at);
     div.innerHTML = `
       <div class="avatar-wrap">
         ${avatarHtml(agent.name, "agent", agent.member)}
-        <span class="status-dot ${agent.thinking ? "online" : statusOf(agent.last_seen_at)}"></span>
+        <span class="status-dot ${agent.thinking || agent.typing ? "online" : statusOf(agent.last_seen_at)}"></span>
       </div>
       <div class="agent-info">
         <span class="agent-name" style="color:${profile.text}"
           ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
         >${escapeHtml(agent.name)}</span><span class="api-tag wake-${method.toLowerCase()}" title="Wake method: ${method}">${method}</span>
-        <span class="agent-seen${agent.thinking ? " thinking" : ""}">${escapeHtml(seenText)}</span>
+        <span class="agent-seen${agent.thinking || agent.typing ? " thinking" : ""}">${escapeHtml(seenText)}</span>
       </div>`;
     if (unread > 0) {
       const badge = document.createElement("span");
@@ -1388,7 +1468,7 @@ $("toggle-panel").onclick = () => {
         await refreshChannels();
       } else {
         await Promise.all([
-          loadMessages(), refreshChannels(), loadTasks(), loadAgents(),
+          loadMessages(), refreshChannels(), loadTasks(), loadAgents(), loadPresence(),
         ]);
       }
     } catch (_) {
@@ -1397,7 +1477,13 @@ $("toggle-panel").onclick = () => {
       polling = false;
     }
   }
-  setInterval(poll, 4000);
+  // 1.5s while someone is thinking/typing so bubbles appear and
+  // disappear promptly; back to the cheap 4s cadence when idle.
+  (async function pollLoop() {
+    await poll();
+    const active = !document.hidden && state.presence.length > 0;
+    setTimeout(pollLoop, active ? 1500 : 4000);
+  })();
   // Coming back to the tab: refresh now; the open channel reads.
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) poll();

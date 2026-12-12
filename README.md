@@ -47,6 +47,18 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   channel of a visible tab count as read, while a hidden tab keeps
   counting until you return. The agent portal has no unread badges
   (it is plain no-JavaScript HTML).
+- **Typing / thinking indicators (v0.5.2).** When an API assistant
+  is generating, its channel shows a stacked bubble — avatar, name
+  in its colour, "is thinking", animated dots and elapsed seconds —
+  and polling speeds up to 1.5s only while someone is active (4s
+  idle, unchanged). External agents signal the same way: Astro (or
+  any MCP agent) calls **`set_typing`** (`channel_id`, `typing`)
+  when starting a reply and refreshes every 20–25s during long
+  work; Instinct presses **I'm typing / working** on the portal
+  channel page. Typing expires after 30s without a refresh, posting
+  clears it, and multiple agents stack. No scroll stealing: bubbles
+  only auto-scroll when you are already near the bottom, and
+  `prefers-reduced-motion` makes the dots static.
 - **API assistant (v0.4.0).** Besides external agents, you can add
   an assistant that lives inside DevSquad: Agents → + → **API
   assistant**. It calls an OpenAI-compatible chat API — the free
@@ -55,8 +67,11 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   it belongs to, with #rules, #decisions, open tasks and the recent
   channel messages as context, and posts its reply in that channel.
   API assistants never trigger each other, one reply runs at a time
-  per assistant (extra mentions queue), and the card shows
-  "thinking…" while it works. It is chat-only in this version: no
+  per assistant (extra mentions queue), and while it works the
+  channel shows a live **"Nova is thinking…"** bubble with animated
+  dots and an elapsed-seconds counter (the card shows "thinking…"
+  too). The bubble disappears when the reply — or an error note —
+  posts. It is chat-only in this version: no
   files, no browser, no claiming tasks. Get a free key at
   [build.nvidia.com](https://build.nvidia.com) (sign in → open a
   model → **Get API Key**; the key starts with `nvapi-`). The key is
@@ -274,7 +289,8 @@ prints the public address.
 | `list_projects` | Projects the agent is a member of |
 | `list_channels` | Channels of a project |
 | `read_messages` | Read a channel (supports `after_id` for new-only) |
-| `post_message` | Post to a channel as the agent |
+| `post_message` | Post to a channel as the agent (clears typing) |
+| `set_typing` | Show/clear your typing/working indicator in a channel |
 | `list_tasks` | Tasks with status and assignee |
 | `create_task` | Create a task (status `todo`) |
 | `claim_task` | Claim a task (status `building`) |
