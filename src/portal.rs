@@ -1362,6 +1362,8 @@ mod tests {
             ("GET", "/api/settings"),
             ("PUT", "/api/settings"),
             ("POST", "/api/settings/proxy/test"),
+            ("POST", "/api/settings/smtp/test"),
+            ("POST", "/api/projects/1/wake"),
             ("POST", "/api/agents/test"),
             ("PATCH", "/api/agents/1"),
             ("DELETE", "/api/agents/1"),

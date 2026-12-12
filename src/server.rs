@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{assistant, db, mcp, proxy};
+use crate::{assistant, db, mcp, proxy, wake};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -102,12 +102,42 @@ fn parse_id(segment: &str) -> Option<i64> {
     segment.parse().ok()
 }
 
-/// Settings as the admin UI sees them: the proxy config plus the
-/// effective proxy URL (null when off/direct).
-fn settings_json(config: &proxy::ProxyConfig) -> Value {
+/// Settings as the admin UI sees them: proxy config + effective
+/// proxy URL, and wake-email SMTP config with the app password
+/// masked out (has_password only, never the value).
+fn settings_json(config: &proxy::ProxyConfig, smtp: &wake::SmtpConfig) -> Value {
     json!({
         "proxy": config.to_json(),
         "proxy_url": config.proxy_url(),
+        "smtp": smtp.to_json(),
+    })
+}
+
+/// Read an SMTP config from a request body (`{"smtp": {...}}` or
+/// flat). Missing fields fall back to `fallback`; a missing/blank
+/// password stays blank here and means "keep stored" on save, or
+/// "use stored" on test.
+fn smtp_config_from_body(
+    body: &Value,
+    fallback: &wake::SmtpConfig,
+) -> Result<wake::SmtpConfig, String> {
+    let source = body.get("smtp").unwrap_or(body);
+    let text = |key: &str, fallback: &str| -> Result<String, String> {
+        match source.get(key) {
+            Some(Value::String(value)) => Ok(value.clone()),
+            Some(_) => Err(format!("smtp {key} must be text")),
+            None => Ok(fallback.to_string()),
+        }
+    };
+    Ok(wake::SmtpConfig {
+        host: text("host", &fallback.host)?,
+        port: match source.get("port") {
+            Some(value) => proxy::parse_port(Some(value))?,
+            None => fallback.port,
+        },
+        username: text("username", &fallback.username)?,
+        password: text("password", "")?,
+        from: text("from", &fallback.from)?,
     })
 }
 
@@ -232,6 +262,91 @@ fn route(
                 "ok": false,
                 "message": format!("❌ {}", error.describe()),
             })),
+        };
+    }
+
+
+    // Wake-email test (admin only): send a real test mail to a
+    // typed address using typed-or-saved SMTP settings (blank
+    // password = stored one). Runs before the request lock: SMTP
+    // can take seconds. The password is never echoed back.
+    if matches!(method, Method::Post) && segments == ["api", "settings", "smtp", "test"] {
+        let (mut smtp, proxy) = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            let saved = match db::get_smtp_config(&conn) {
+                Ok(config) => config,
+                Err(e) => return json_err(500, &e),
+            };
+            let typed = match smtp_config_from_body(body, &saved) {
+                Ok(config) => config,
+                Err(e) => return json_err(400, &e),
+            };
+            let mut smtp = match typed.validated() {
+                Ok(config) => config,
+                Err(e) => return json_err(400, &e),
+            };
+            if smtp.password.is_empty() {
+                smtp.password = saved.password;
+            }
+            let saved_proxy = db::get_proxy_config(&conn).unwrap_or_default();
+            // Typed proxy values win, so testing before saving works.
+            let proxy = proxy_config_from_body(body, &saved_proxy)
+                .unwrap_or(saved_proxy);
+            (smtp, proxy)
+        };
+        let to = body.get("to").and_then(Value::as_str).unwrap_or("");
+        let to = match db::validate_email(to) {
+            Ok(to) => to,
+            Err(e) => return json_err(400, &format!("test address: {e}")),
+        };
+        if !smtp.is_configured() {
+            return json_ok(json!({
+                "ok": false,
+                "message": format!("❌ {}", wake::WakeError::NotConfigured.describe()),
+            }));
+        }
+        smtp.password = smtp.password.trim().to_string();
+        return match wake::send_email(
+            &smtp,
+            &proxy,
+            &to,
+            "DevSquad wake email test",
+            "This is a test from DevSquad's wake-up button settings.\n\
+             If you can read this, wake emails work.",
+        ) {
+            Ok(()) => json_ok(json!({
+                "ok": true,
+                "message": format!("✅ Test email sent to {to}"),
+            })),
+            Err(error) => json_ok(json!({
+                "ok": false,
+                "message": format!("❌ {}", error.describe()),
+            })),
+        };
+    }
+
+    // 🔔 Wake up (admin only): literally send the request to the
+    // agents — API assistants via the #general mention, external
+    // agents by wake email. Agents cannot call this: the portal
+    // has no such route and MCP has no wake tool, so nobody can
+    // spam wake emails. Runs before the request lock because
+    // sending mail can take seconds.
+    if matches!(method, Method::Post)
+        && segments.len() == 4
+        && segments[0] == "api"
+        && segments[1] == "projects"
+        && segments[3] == "wake"
+    {
+        let Some(project_id) = parse_id(segments[2]) else {
+            return json_err(400, "bad project id");
+        };
+        let agent_id = body.get("agent_id").and_then(Value::as_i64);
+        return match wake::perform_wake(db, project_id, agent_id) {
+            Ok(summary) => json_ok(summary),
+            Err(e) => json_err(400, &e),
         };
     }
 
@@ -429,6 +544,11 @@ fn route(
             }
             match db::create_agent(&conn, name) {
                 Ok((agent_id, token)) => {
+                    if let Some(email) = body.get("wake_email").and_then(Value::as_str) {
+                        if let Err(e) = db::set_agent_wake_email(&conn, agent_id, email) {
+                            return json_err(400, &e);
+                        }
+                    }
                     // Optionally add the new agent straight into a project.
                     if let Some(project_id) = body.get("project_id").and_then(Value::as_i64) {
                         let _ = db::add_agent_to_project(&conn, project_id, agent_id);
@@ -459,6 +579,14 @@ fn route(
             let Some(agent_id) = parse_id(agent_id) else {
                 return json_err(400, "bad agent id");
             };
+            // External agent edit: wake email (blank clears it).
+            if let Some(email) = body.get("wake_email").and_then(Value::as_str) {
+                return match db::set_agent_wake_email(&conn, agent_id, email) {
+                    Ok(true) => json_ok(json!({ "ok": true })),
+                    Ok(false) => json_err(404, "external agent not found"),
+                    Err(e) => json_err(400, &e),
+                };
+            }
             let base_url = body.get("api_base_url").and_then(Value::as_str).unwrap_or("");
             let model = body.get("api_model").and_then(Value::as_str).unwrap_or("");
             let key = body.get("api_key").and_then(Value::as_str).unwrap_or("");
@@ -483,10 +611,12 @@ fn route(
         // Admin only, like everything on this port: the agent portal
         // has no settings routes (404) and MCP has no settings tool.
         // First setting: the outbound proxy future API agents use.
-        (Method::Get, ["api", "settings"]) => match db::get_proxy_config(&conn) {
-            Ok(config) => json_ok(settings_json(&config)),
-            Err(e) => json_err(500, &e),
-        },
+        (Method::Get, ["api", "settings"]) => {
+            match (db::get_proxy_config(&conn), db::get_smtp_config(&conn)) {
+                (Ok(config), Ok(smtp)) => json_ok(settings_json(&config, &smtp)),
+                (Err(e), _) | (_, Err(e)) => json_err(500, &e),
+            }
+        }
         (Method::Put, ["api", "settings"]) | (Method::Patch, ["api", "settings"]) => {
             let saved = match db::get_proxy_config(&conn) {
                 Ok(config) => config,
@@ -496,10 +626,32 @@ fn route(
                 Ok(config) => config,
                 Err(e) => return json_err(400, &e),
             };
-            match db::save_proxy_config(&conn, config) {
-                Ok(config) => json_ok(settings_json(&config)),
-                Err(e) => json_err(400, &e),
-            }
+            let config = match db::save_proxy_config(&conn, config) {
+                Ok(config) => config,
+                Err(e) => return json_err(400, &e),
+            };
+            // SMTP section is optional in the body (older clients
+            // send proxy only); blank password keeps the stored one.
+            let smtp = if body.get("smtp").is_some() {
+                let saved_smtp = match db::get_smtp_config(&conn) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(500, &e),
+                };
+                let typed = match smtp_config_from_body(body, &saved_smtp) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(400, &e),
+                };
+                match db::save_smtp_config(&conn, typed) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(400, &e),
+                }
+            } else {
+                match db::get_smtp_config(&conn) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(500, &e),
+                }
+            };
+            json_ok(settings_json(&config, &smtp))
         }
 
         _ => json_err(404, "not found"),

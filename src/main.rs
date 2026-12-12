@@ -20,6 +20,7 @@ mod mcp;
 mod portal;
 mod proxy;
 mod server;
+mod wake;
 
 use rusqlite::Connection;
 use std::io::{BufRead, Write};

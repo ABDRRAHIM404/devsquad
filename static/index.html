@@ -36,6 +36,7 @@
         <span id="chat-title">Pick a project</span>
         <span id="chat-purpose"></span>
       </div>
+      <button id="wake-squad" title="Wake up the squad — literally sends the request to each agent">🔔 Wake up</button>
       <button id="toggle-panel" class="icon-btn" title="Tasks and agents" aria-label="Toggle tasks panel">▦</button>
     </header>
 
@@ -118,6 +119,19 @@
       <input id="agent-name" type="text" placeholder="Nova" required autocomplete="off">
     </div>
 
+    <div id="agent-external-fields">
+      <div class="modal-field">
+        <label for="agent-wake-email">Wake email (optional)</label>
+        <input id="agent-wake-email" type="email" autocomplete="off" spellcheck="false"
+               placeholder="astro-abderrahim@muse.ai">
+      </div>
+      <p class="modal-note">The 🔔 wake-up button emails this address from your
+        Gmail (set up in ⚙ Settings) so the agent literally gets the request —
+        no telling them outside. Leave empty if the agent has no email wake
+        path; it is then labelled <b>Manual</b> and sees the #general call on
+        its next check.</p>
+    </div>
+
     <div id="agent-api-fields" class="hidden">
       <div class="modal-field">
         <label for="agent-base-url">Base URL</label>
@@ -193,10 +207,47 @@
       This controls DevSquad's own outbound calls only — Tailscale has its
       own separate proxy setting.</p>
 
+    <h3 class="settings-subtitle">🔔 Wake email (SMTP)</h3>
+    <div class="settings-fields">
+      <div class="modal-field settings-host">
+        <label for="settings-smtp-host">SMTP host</label>
+        <input id="settings-smtp-host" type="text" placeholder="smtp.gmail.com"
+               autocomplete="off" spellcheck="false">
+      </div>
+      <div class="modal-field settings-port">
+        <label for="settings-smtp-port">Port</label>
+        <input id="settings-smtp-port" type="number" min="1" max="65535"
+               placeholder="587" autocomplete="off">
+      </div>
+    </div>
+    <div class="modal-field">
+      <label for="settings-smtp-username">Your Gmail</label>
+      <input id="settings-smtp-username" type="email" placeholder="you@gmail.com"
+             autocomplete="off" spellcheck="false">
+    </div>
+    <div class="modal-field">
+      <label for="settings-smtp-password">Gmail App Password</label>
+      <input id="settings-smtp-password" type="password" autocomplete="off" spellcheck="false"
+             placeholder="16-letter app password">
+    </div>
+    <div class="modal-field">
+      <label for="settings-smtp-test-to">Send a test email to</label>
+      <input id="settings-smtp-test-to" type="email" placeholder="astro-abderrahim@muse.ai"
+             autocomplete="off" spellcheck="false">
+    </div>
+    <p class="modal-note">Wake emails must come <b>from your own Gmail</b> so
+      Astro treats them as your instruction. Gmail needs 2-Step Verification
+      plus an <b>App Password</b> (Google Account → Security → 2-Step
+      Verification → App passwords) — your normal password will not work.
+      The app password is stored only in DevSquad's database on this PC and
+      is never shown again. Sending goes through the proxy above when it is on.</p>
+    <div id="settings-smtp-result" class="settings-result hidden" role="status"></div>
+
     <div id="settings-test-result" class="settings-result hidden" role="status"></div>
 
     <div class="dialog-actions settings-actions">
-      <button type="button" id="settings-test">Test connection</button>
+      <button type="button" id="settings-test">Test proxy</button>
+      <button type="button" id="settings-smtp-test">Send test email</button>
       <span class="settings-spacer"></span>
       <button type="button" id="settings-cancel">Cancel</button>
       <button type="submit" id="settings-save">Save</button>

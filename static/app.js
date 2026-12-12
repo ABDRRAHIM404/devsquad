@@ -302,6 +302,23 @@ function settingsValues() {
   };
 }
 
+function smtpValues() {
+  return {
+    host: $("settings-smtp-host").value.trim() || "smtp.gmail.com",
+    port: Number($("settings-smtp-port").value) || 587,
+    username: $("settings-smtp-username").value.trim(),
+    password: $("settings-smtp-password").value.trim(),
+    from: "",
+  };
+}
+
+function showSmtpResult(text, ok) {
+  const box = $("settings-smtp-result");
+  box.textContent = text;
+  box.classList.remove("hidden");
+  box.classList.toggle("bad", !ok);
+}
+
 function showSettingsResult(text, ok) {
   const box = $("settings-test-result");
   box.textContent = text;
@@ -311,15 +328,25 @@ function showSettingsResult(text, ok) {
 
 function closeSettings() {
   $("settings-dialog").classList.add("hidden");
+  $("settings-smtp-password").value = ""; // never keep it in the DOM
 }
 
 $("open-settings").onclick = async () => {
   $("settings-test-result").classList.add("hidden");
+  $("settings-smtp-result").classList.add("hidden");
   try {
     const settings = await api("/api/settings");
     $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
     $("settings-proxy-host").value = settings.proxy.host || "";
     $("settings-proxy-port").value = settings.proxy.port || 8080;
+    const smtp = settings.smtp || {};
+    $("settings-smtp-host").value = smtp.host || "smtp.gmail.com";
+    $("settings-smtp-port").value = smtp.port || 587;
+    $("settings-smtp-username").value = smtp.username || "";
+    $("settings-smtp-password").value = "";
+    $("settings-smtp-password").placeholder = smtp.has_password
+      ? "Saved app password — leave blank to keep it"
+      : "16-letter app password";
   } catch (error) {
     showToast(`Could not load settings: ${error.message}`);
     return;
@@ -359,6 +386,27 @@ $("settings-test").onclick = async () => {
   }
 };
 
+$("settings-smtp-test").onclick = async () => {
+  const button = $("settings-smtp-test");
+  button.disabled = true;
+  showSmtpResult("Sending…", true);
+  try {
+    const result = await api("/api/settings/smtp/test", {
+      method: "POST",
+      body: JSON.stringify({
+        smtp: smtpValues(),
+        proxy: settingsValues(),
+        to: $("settings-smtp-test-to").value.trim(),
+      }),
+    });
+    showSmtpResult(result.message, result.ok);
+  } catch (error) {
+    showSmtpResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
 $("settings-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = $("settings-save");
@@ -366,12 +414,14 @@ $("settings-form").onsubmit = async (event) => {
   try {
     const settings = await api("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ proxy: settingsValues() }),
+      body: JSON.stringify({ proxy: settingsValues(), smtp: smtpValues() }),
     });
     closeSettings();
-    showToast(settings.proxy.enabled
-      ? `Proxy on: ${settings.proxy_url}`
-      : "Proxy off — direct connection");
+    showToast(settings.smtp?.configured
+      ? "Settings saved — wake email ready 🔔"
+      : settings.proxy.enabled
+        ? `Proxy on: ${settings.proxy_url}`
+        : "Settings saved — proxy off, direct connection");
   } catch (error) {
     showSettingsResult(`❌ ${error.message}`, false);
   } finally {
@@ -867,6 +917,49 @@ $("new-task").onclick = async () => {
   } catch (error) { showToast(error.message); }
 };
 
+// -------------------------------------------------------------------- wake up
+// 🔔 literally sends the request: API assistants are woken by the
+// #general mention, external agents with a wake email get a real
+// email from Abderrahim's Gmail, and agents with no wake path are
+// honestly reported as Manual.
+function wakeMethodOf(agent) {
+  if (agent.kind === "api") return "Direct";
+  return agent.wake_email ? "Email" : "Manual";
+}
+
+function wokenText(epochSeconds) {
+  if (!epochSeconds) return "";
+  const time = new Date(epochSeconds * 1000)
+    .toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return ` · woken ${time}`;
+}
+
+async function wakeAgents(agentId = null) {
+  if (!state.projectId) return showToast("Create or pick a project first.");
+  const button = $("wake-squad");
+  button.disabled = true;
+  try {
+    const result = await api(`/api/projects/${state.projectId}/wake`, {
+      method: "POST",
+      body: JSON.stringify(agentId ? { agent_id: agentId } : {}),
+    });
+    const parts = [];
+    if (result.woken?.length) parts.push(`🔔 Woke ${result.woken.join(", ")}`);
+    if (result.emailed?.length) parts.push(`email sent to ${result.emailed.join(", ")}`);
+    for (const skipped of result.skipped || []) {
+      parts.push(`${skipped.name}: ${skipped.reason}`);
+    }
+    showToast(parts.join(" · ") || "Nobody to wake");
+    await Promise.all([loadAgents(), loadMessages()]);
+  } catch (error) {
+    showToast(`Wake failed: ${error.message}`);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("wake-squad").onclick = () => wakeAgents();
+
 // -------------------------------------------------------------------- agents
 
 async function loadAgents() {
@@ -883,6 +976,7 @@ function renderAgents() {
   const signature = JSON.stringify(agents.map((a) => [
     a.id, a.name, a.member, statusOf(a.last_seen_at), lastSeenText(a.last_seen_at),
     state.unreadByAgent[a.name] || 0, a.kind, a.api_model, a.thinking,
+    a.wake_email, a.last_woken_at,
   ]));
   if (signature === state.agentsSignature) return;
   state.agentsSignature = signature;
@@ -900,11 +994,13 @@ function renderAgents() {
     div.className = "agent" + (unread > 0 ? " unread" : "");
     if (unread > 0) div.title = `${unread} unread from ${agent.name}`;
     const isApi = agent.kind === "api";
-    const seenText = agent.thinking
+    const method = wakeMethodOf(agent);
+    const seenText = (agent.thinking
       ? "thinking…"
       : isApi
         ? `API assistant · ${agent.api_model || ""}`
-        : lastSeenText(agent.last_seen_at);
+        : lastSeenText(agent.last_seen_at))
+      + wokenText(agent.last_woken_at);
     div.innerHTML = `
       <div class="avatar-wrap">
         ${avatarHtml(agent.name, "agent", agent.member)}
@@ -913,7 +1009,7 @@ function renderAgents() {
       <div class="agent-info">
         <span class="agent-name" style="color:${profile.text}"
           ${agent.member ? `data-mention="${escapeAttr(agent.name)}" title="Mention @${escapeAttr(agent.name)}"` : ""}
-        >${escapeHtml(agent.name)}</span>${isApi ? '<span class="api-tag">API</span>' : ""}
+        >${escapeHtml(agent.name)}</span><span class="api-tag wake-${method.toLowerCase()}" title="Wake method: ${method}">${method}</span>
         <span class="agent-seen${agent.thinking ? " thinking" : ""}">${escapeHtml(seenText)}</span>
       </div>`;
     if (unread > 0) {
@@ -923,12 +1019,25 @@ function renderAgents() {
       badge.setAttribute("aria-label", `${unread} unread from ${agent.name}`);
       div.appendChild(badge);
     }
-    if (isApi) {
+    if (agent.member) {
+      const bell = document.createElement("button");
+      bell.className = "agent-icon-btn wake-btn";
+      bell.textContent = "🔔";
+      bell.title = method === "Manual"
+        ? `Wake ${agent.name} (Manual — no wake path, posts the #general call)`
+        : `Wake ${agent.name} (${method})`;
+      bell.setAttribute("aria-label", `Wake ${agent.name}`);
+      bell.onclick = () => wakeAgents(agent.id);
+      div.appendChild(bell);
+    }
+    {
       const edit = document.createElement("button");
       edit.className = "agent-icon-btn";
       edit.textContent = "✎";
-      edit.title = `Edit ${agent.name} (model / key)`;
-      edit.setAttribute("aria-label", `Edit API agent ${agent.name}`);
+      edit.title = isApi
+        ? `Edit ${agent.name} (model / key)`
+        : `Edit ${agent.name} (wake email)`;
+      edit.setAttribute("aria-label", `Edit agent ${agent.name}`);
       edit.onclick = () => openAgentDialog(agent);
       div.appendChild(edit);
     }
@@ -975,6 +1084,7 @@ function agentDialogKind() {
 function syncAgentDialogKind() {
   const isApi = agentDialogKind() === "api";
   $("agent-api-fields").classList.toggle("hidden", !isApi);
+  $("agent-external-fields").classList.toggle("hidden", isApi);
   $("agent-test").classList.toggle("hidden", !isApi);
   $("agent-model").required = isApi;
   $("agent-base-url").required = isApi;
@@ -997,8 +1107,9 @@ function openAgentDialog(agent = null) {
   $("agent-name").value = agent ? agent.name : "";
   $("agent-name").disabled = !!agent; // mentions use the name; keep it stable
   document.querySelector(
-    `input[name="agent-kind"][value="${agent ? "api" : "external"}"]`,
+    `input[name="agent-kind"][value="${agent?.kind === "api" ? "api" : "external"}"]`,
   ).checked = true;
+  $("agent-wake-email").value = agent?.wake_email || "";
   for (const radio of document.querySelectorAll('input[name="agent-kind"]')) {
     radio.disabled = !!agent;
   }
@@ -1010,7 +1121,8 @@ function openAgentDialog(agent = null) {
     : "nvapi-… (free key from build.nvidia.com)";
   syncAgentDialogKind();
   $("agent-dialog").classList.remove("hidden");
-  (agent ? $("agent-model") : $("agent-name")).focus();
+  (agent?.kind === "api" ? $("agent-model")
+    : agent ? $("agent-wake-email") : $("agent-name")).focus();
 }
 
 function closeAgentDialog() {
@@ -1059,7 +1171,14 @@ $("agent-form").onsubmit = async (event) => {
   const button = $("agent-save");
   button.disabled = true;
   try {
-    if (editingAgentId) {
+    if (editingAgentId && agentDialogKind() !== "api") {
+      await api(`/api/agents/${editingAgentId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ wake_email: $("agent-wake-email").value.trim() }),
+      });
+      closeAgentDialog();
+      showToast("Wake email saved");
+    } else if (editingAgentId) {
       await api(`/api/agents/${editingAgentId}`, {
         method: "PATCH",
         body: JSON.stringify({
@@ -1091,6 +1210,7 @@ $("agent-form").onsubmit = async (event) => {
         body: JSON.stringify({
           name: $("agent-name").value.trim(),
           project_id: state.projectId,
+          wake_email: $("agent-wake-email").value.trim(),
         }),
       });
       closeAgentDialog();

@@ -862,3 +862,41 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   .agent-kind-row { flex-direction: column; }
   .agent-icon-btn { opacity: 0.75; }
 }
+
+/* Wake up (v0.5.0): squad button, per-agent bell, method tags */
+#wake-squad {
+  flex: none;
+  border: 1px solid rgba(251,191,36,0.55);
+  background: linear-gradient(135deg, rgba(245,158,11,0.35), rgba(244,63,94,0.30));
+  color: #fff;
+  font-weight: 800;
+  font-size: 13px;
+  border-radius: 99px;
+  padding: 8px 14px;
+  cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
+}
+#wake-squad:hover { background: linear-gradient(135deg, rgba(245,158,11,0.55), rgba(244,63,94,0.45)); }
+#wake-squad:active { transform: scale(0.96); }
+#wake-squad:disabled { opacity: 0.55; cursor: wait; }
+.agent-icon-btn.wake-btn { opacity: 0.85; }
+.api-tag.wake-email {
+  color: #fde68a;
+  border-color: rgba(251,191,36,0.55);
+  background: rgba(245,158,11,0.18);
+}
+.api-tag.wake-manual {
+  color: rgba(226,232,255,0.75);
+  border-color: rgba(255,255,255,0.28);
+  background: rgba(255,255,255,0.08);
+}
+.settings-subtitle {
+  margin: 20px 0 10px;
+  color: #fff;
+  font-size: 15px;
+}
+/* Settings dialog grew (proxy + wake email): scroll inside. */
+#settings-dialog .dialog-box {
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+}

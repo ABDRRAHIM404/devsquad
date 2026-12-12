@@ -111,9 +111,10 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         );
 
         -- App settings (v0.3.6): simple key-value store, edited from
-        -- the admin UI Settings dialog. First user: the outbound
-        -- proxy (proxy_enabled / proxy_host / proxy_port) that future
-        -- API agents will use. No secrets belong in here.
+        -- the admin UI Settings dialog. Users: the outbound proxy
+        -- (proxy_enabled / proxy_host / proxy_port) API agents use,
+        -- and the wake-email SMTP config (smtp_*; the app password
+        -- is a secret that lives only here, masked in responses).
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -134,6 +135,13 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         ("api_model", "TEXT NOT NULL DEFAULT ''"),
         ("api_key", "TEXT NOT NULL DEFAULT ''"),
         ("api_status", "TEXT NOT NULL DEFAULT ''"),
+        // Migration (v0.5.0): literal wake-up. External agents get a
+        // wake email address DevSquad mails when 🔔 is pressed;
+        // last_woken_at drives the cooldown + card display. The
+        // wake email is admin-only data: list_agents (admin UI) is
+        // the only place it is returned, never portal/MCP.
+        ("wake_email", "TEXT NOT NULL DEFAULT ''"),
+        ("last_woken_at", "INTEGER"),
     ] {
         ensure_column(conn, "agents", column, definition)?;
     }
@@ -335,6 +343,42 @@ pub fn save_proxy_config(
 }
 
 // ---------------------------------------------------------------- projects
+
+/// The saved wake-email SMTP config (v0.5.0). Defaults: Gmail
+/// submission host/port, no username/password until Abderrahim
+/// fills them in ⚙ Settings.
+pub fn get_smtp_config(conn: &Connection) -> DbResult<crate::wake::SmtpConfig> {
+    let defaults = crate::wake::SmtpConfig::default();
+    Ok(crate::wake::SmtpConfig {
+        host: get_setting(conn, "smtp_host")?.unwrap_or(defaults.host),
+        port: get_setting(conn, "smtp_port")?
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p >= 1)
+            .unwrap_or(defaults.port),
+        username: get_setting(conn, "smtp_username")?.unwrap_or_default(),
+        password: get_setting(conn, "smtp_password")?.unwrap_or_default(),
+        from: get_setting(conn, "smtp_from")?.unwrap_or_default(),
+    })
+}
+
+/// Validate then save the SMTP config. A blank password keeps the
+/// stored one (the dialog never receives it back, so blank is the
+/// only way to say "unchanged"). Returns the stored config.
+pub fn save_smtp_config(
+    conn: &Connection,
+    config: crate::wake::SmtpConfig,
+) -> DbResult<crate::wake::SmtpConfig> {
+    let mut config = config.validated()?;
+    if config.password.is_empty() {
+        config.password = get_smtp_config(conn)?.password;
+    }
+    set_setting(conn, "smtp_host", &config.host)?;
+    set_setting(conn, "smtp_port", &config.port.to_string())?;
+    set_setting(conn, "smtp_username", &config.username)?;
+    set_setting(conn, "smtp_password", &config.password)?;
+    set_setting(conn, "smtp_from", &config.from)?;
+    Ok(config)
+}
 
 pub fn create_project(conn: &Connection, name: &str, description: &str) -> DbResult<i64> {
     let name = name.trim();
@@ -578,6 +622,69 @@ fn new_token() -> String {
     format!("ds_{}", random_hex(24))
 }
 
+
+/// Validate an email address (wake addresses, SMTP username/from).
+/// Deliberately simple: one @, dotted domain, no spaces or header
+/// tricks. Returns the trimmed address.
+pub fn validate_email(address: &str) -> DbResult<String> {
+    let address = address.trim();
+    let bad = |why: &str| -> String { format!("{why} — for example astro-abderrahim@muse.ai") };
+    if address.is_empty() {
+        return Err(bad("email address is empty"));
+    }
+    if address.len() > 254
+        || address.contains(char::is_whitespace)
+        || address.contains(['<', '>', '"', ',', ';', '\\'])
+    {
+        return Err(bad("that does not look like an email address"));
+    }
+    let mut parts = address.split('@');
+    let (local, domain) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => (local, domain),
+        _ => return Err(bad("email address needs exactly one @")),
+    };
+    if local.is_empty() || local.starts_with('.') || local.ends_with('.') {
+        return Err(bad("that does not look like an email address"));
+    }
+    if !domain.contains('.')
+        || domain.starts_with(['.', '-'])
+        || domain.ends_with(['.', '-'])
+        || domain.contains("..")
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err(bad("email domain looks wrong"));
+    }
+    Ok(address.to_string())
+}
+
+/// Set (or clear, with "") an external agent's wake email.
+/// Returns false when no such external agent exists. API agents
+/// wake directly and never need one.
+pub fn set_agent_wake_email(conn: &Connection, agent_id: i64, email: &str) -> DbResult<bool> {
+    let email = if email.trim().is_empty() {
+        String::new()
+    } else {
+        validate_email(email)?
+    };
+    let changed = conn
+        .execute(
+            "UPDATE agents SET wake_email = ?1 WHERE id = ?2 AND kind != 'api'",
+            params![email, agent_id],
+        )
+        .map_err(err)?;
+    Ok(changed > 0)
+}
+
+/// Record when an agent was last woken (cooldown + card display).
+pub fn set_last_woken(conn: &Connection, agent_id: i64, at: i64) {
+    let _ = conn.execute(
+        "UPDATE agents SET last_woken_at = ?1 WHERE id = ?2",
+        params![at, agent_id],
+    );
+}
+
 /// Create an agent. Returns (agent_id, token). The token is shown once;
 /// only its hash is stored.
 pub fn create_agent(conn: &Connection, name: &str) -> DbResult<(i64, String)> {
@@ -806,7 +913,8 @@ pub fn list_agents(conn: &Connection, project_id: i64) -> DbResult<Value> {
             "SELECT a.id, a.name, a.last_seen_at,
                     EXISTS(SELECT 1 FROM project_agents pa
                            WHERE pa.agent_id = a.id AND pa.project_id = ?1),
-                    a.kind, a.api_base_url, a.api_model, a.api_key, a.api_status
+                    a.kind, a.api_base_url, a.api_model, a.api_key, a.api_status,
+                    a.wake_email, a.last_woken_at
              FROM agents a ORDER BY a.id",
         )
         .map_err(err)?;
@@ -824,6 +932,8 @@ pub fn list_agents(conn: &Connection, project_id: i64) -> DbResult<Value> {
                 "has_key": !key.is_empty(),
                 "key_hint": key_hint(&key),
                 "thinking": row.get::<_, String>(8)? == "thinking",
+                "wake_email": row.get::<_, String>(9)?,
+                "last_woken_at": row.get::<_, Option<i64>>(10)?,
             }))
         })
         .map_err(err)?;
@@ -1595,5 +1705,56 @@ mod tests {
         let agents = list_agents(&conn, project_id).unwrap();
         assert_eq!(agents.as_array().unwrap()[0]["kind"], "external");
         assert_eq!(agents.as_array().unwrap()[0]["has_key"], false);
+    }
+
+    #[test]
+    fn wake_email_and_smtp_settings() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let (astro_id, _) = create_agent(&conn, "Astro").unwrap();
+        add_agent_to_project(&conn, project_id, astro_id).unwrap();
+
+        // Validation.
+        assert!(validate_email("astro-abderrahim@muse.ai").is_ok());
+        assert!(validate_email("not-an-email").is_err());
+        assert!(validate_email("a@b").is_err());
+        assert!(validate_email("a b@c.example").is_err());
+        assert!(validate_email("a@@c.example").is_err());
+        assert!(set_agent_wake_email(&conn, astro_id, "bad").is_err());
+
+        // Set, list (admin view), clear.
+        assert!(set_agent_wake_email(&conn, astro_id, " astro-abderrahim@muse.ai ").unwrap());
+        let agents = list_agents(&conn, project_id).unwrap();
+        assert_eq!(agents.as_array().unwrap()[0]["wake_email"], "astro-abderrahim@muse.ai");
+        assert_eq!(agents.as_array().unwrap()[0]["last_woken_at"], Value::Null);
+        set_last_woken(&conn, astro_id, 12345);
+        let agents = list_agents(&conn, project_id).unwrap();
+        assert_eq!(agents.as_array().unwrap()[0]["last_woken_at"], 12345);
+        assert!(set_agent_wake_email(&conn, astro_id, "").unwrap());
+        // API agents cannot get a wake email (they wake directly).
+        let nova_id = create_api_agent(&conn, "Nova", "https://x.example/v1", "m", "k1234").unwrap();
+        assert!(!set_agent_wake_email(&conn, nova_id, "nova@example.com").unwrap());
+
+        // SMTP settings: defaults, roundtrip, blank password keeps.
+        let defaults = get_smtp_config(&conn).unwrap();
+        assert_eq!(defaults.host, "smtp.gmail.com");
+        assert_eq!(defaults.port, 587);
+        assert!(!defaults.is_configured());
+        let saved = save_smtp_config(&conn, crate::wake::SmtpConfig {
+            host: "smtp.gmail.com".into(), port: 587,
+            username: "abdo@example.com".into(),
+            password: "abcd efgh ijkl mnop".into(), from: String::new(),
+        }).unwrap();
+        assert!(saved.is_configured());
+        assert_eq!(saved.password, "abcdefghijklmnop");
+        let saved = save_smtp_config(&conn, crate::wake::SmtpConfig {
+            host: "smtp.gmail.com".into(), port: 465,
+            username: "abdo@example.com".into(),
+            password: String::new(), from: String::new(),
+        }).unwrap();
+        assert_eq!(saved.port, 465);
+        assert_eq!(saved.password, "abcdefghijklmnop"); // kept
+        // Masked JSON never carries the password.
+        assert!(!saved.to_json().to_string().contains("abcdefghijklmnop"));
     }
 }
