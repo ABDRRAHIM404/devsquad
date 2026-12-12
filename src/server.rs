@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{db, mcp};
+use crate::{db, mcp, proxy};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -102,6 +102,45 @@ fn parse_id(segment: &str) -> Option<i64> {
     segment.parse().ok()
 }
 
+/// Settings as the admin UI sees them: the proxy config plus the
+/// effective proxy URL (null when off/direct).
+fn settings_json(config: &proxy::ProxyConfig) -> Value {
+    json!({
+        "proxy": config.to_json(),
+        "proxy_url": config.proxy_url(),
+    })
+}
+
+/// Read a proxy config from a request body. Accepts either
+/// `{"proxy": {"enabled":…, "host":…, "port":…}}` or the flat
+/// `{"enabled":…, "host":…, "port":…}`. Missing fields fall back to
+/// `fallback` (the saved config), so partial updates work.
+fn proxy_config_from_body(
+    body: &Value,
+    fallback: &proxy::ProxyConfig,
+) -> Result<proxy::ProxyConfig, String> {
+    let source = body.get("proxy").unwrap_or(body);
+    let enabled = match source.get("enabled") {
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("proxy enabled must be true or false".into()),
+        None => fallback.enabled,
+    };
+    let host = match source.get("host") {
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("proxy host must be text".into()),
+        None => fallback.host.clone(),
+    };
+    let port = match source.get("port") {
+        Some(value) => proxy::parse_port(Some(value))?,
+        None => fallback.port,
+    };
+    Ok(proxy::ProxyConfig {
+        enabled,
+        host,
+        port,
+    })
+}
+
 fn route(
     db: &SharedDb,
     method: &Method,
@@ -109,6 +148,41 @@ fn route(
     body: &Value,
     auth_token: Option<&str>,
 ) -> (u16, &'static str, String) {
+    // Proxy reachability test (admin only). Handled before taking
+    // the database lock for the whole request: a TCP connect can
+    // take up to the test timeout, and chat polling must not stall
+    // behind it. The body may carry host/port to test before saving;
+    // missing fields fall back to the saved settings. Testing works
+    // whether the proxy is switched on or off.
+    if matches!(method, Method::Post) && segments == ["api", "settings", "proxy", "test"] {
+        let saved = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            match db::get_proxy_config(&conn) {
+                Ok(config) => config,
+                Err(e) => return json_err(500, &e),
+            }
+        };
+        let config = match proxy_config_from_body(body, &saved) {
+            Ok(config) => config,
+            Err(e) => return json_err(400, &e),
+        };
+        // A test needs a host even when the proxy is off, so validate
+        // as if enabled (this also rejects URLs/credentials clearly).
+        let config = proxy::ProxyConfig {
+            enabled: true,
+            ..config
+        };
+        let config = match config.validated() {
+            Ok(config) => config,
+            Err(e) => return json_err(400, &e),
+        };
+        let result = proxy::test_connection(&config.host, config.port);
+        return json_ok(result.to_json(&config.host, config.port));
+    }
+
     let conn = match db.lock() {
         Ok(conn) => conn,
         Err(_) => return json_err(500, "database lock poisoned"),
@@ -301,6 +375,29 @@ fn route(
             };
             match db::add_agent_to_project(&conn, project_id, agent_id) {
                 Ok(()) => json_ok(json!({ "ok": true })),
+                Err(e) => json_err(400, &e),
+            }
+        }
+
+        // ------------------------------------------------------- settings
+        // Admin only, like everything on this port: the agent portal
+        // has no settings routes (404) and MCP has no settings tool.
+        // First setting: the outbound proxy future API agents use.
+        (Method::Get, ["api", "settings"]) => match db::get_proxy_config(&conn) {
+            Ok(config) => json_ok(settings_json(&config)),
+            Err(e) => json_err(500, &e),
+        },
+        (Method::Put, ["api", "settings"]) | (Method::Patch, ["api", "settings"]) => {
+            let saved = match db::get_proxy_config(&conn) {
+                Ok(config) => config,
+                Err(e) => return json_err(500, &e),
+            };
+            let config = match proxy_config_from_body(body, &saved) {
+                Ok(config) => config,
+                Err(e) => return json_err(400, &e),
+            };
+            match db::save_proxy_config(&conn, config) {
+                Ok(config) => json_ok(settings_json(&config)),
                 Err(e) => json_err(400, &e),
             }
         }

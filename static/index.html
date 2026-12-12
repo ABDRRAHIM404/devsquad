@@ -10,7 +10,10 @@
 <div id="app">
   <!-- Left: projects and channels -->
   <aside id="sidebar" class="glass">
-    <div class="brand"><span class="brand-orb" aria-hidden="true"></span>DevSquad</div>
+    <div class="brand-row">
+      <div class="brand"><span class="brand-orb" aria-hidden="true"></span>DevSquad</div>
+      <button id="open-settings" title="Settings" aria-label="Settings">⚙</button>
+    </div>
 
     <div class="side-heading">
       <span>Projects</span>
@@ -92,6 +95,52 @@
       <button id="token-close">Done</button>
     </div>
   </div>
+</div>
+
+<!-- Settings: outbound proxy for API agents -->
+<div id="settings-dialog" class="overlay hidden">
+  <form id="settings-form" class="dialog-box glass-strong">
+    <h2>⚙ Settings</h2>
+
+    <div class="settings-row">
+      <div>
+        <div class="settings-label">Use proxy</div>
+        <div class="settings-hint">For DevSquad's outbound calls (API agents)</div>
+      </div>
+      <label class="switch">
+        <input id="settings-proxy-enabled" type="checkbox">
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
+    </div>
+
+    <div class="settings-fields">
+      <div class="modal-field settings-host">
+        <label for="settings-proxy-host">Proxy IP / host</label>
+        <input id="settings-proxy-host" type="text" placeholder="192.168.1.101"
+               autocomplete="off" spellcheck="false">
+      </div>
+      <div class="modal-field settings-port">
+        <label for="settings-proxy-port">Port</label>
+        <input id="settings-proxy-port" type="number" min="1" max="65535"
+               placeholder="8080" autocomplete="off">
+      </div>
+    </div>
+
+    <p class="modal-note">At home, use the EveryProxy address from your phone
+      (for example <b>192.168.1.101</b> port <b>8080</b>). When the phone's IP
+      changes, update it here. Turn the proxy off outside home.
+      This controls DevSquad's own outbound calls only — Tailscale has its
+      own separate proxy setting.</p>
+
+    <div id="settings-test-result" class="settings-result hidden" role="status"></div>
+
+    <div class="dialog-actions settings-actions">
+      <button type="button" id="settings-test">Test connection</button>
+      <span class="settings-spacer"></span>
+      <button type="button" id="settings-cancel">Cancel</button>
+      <button type="submit" id="settings-save">Save</button>
+    </div>
+  </form>
 </div>
 
 <div id="toast" class="hidden" role="status"></div>

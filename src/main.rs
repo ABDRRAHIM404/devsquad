@@ -17,6 +17,7 @@
 mod db;
 mod mcp;
 mod portal;
+mod proxy;
 mod server;
 
 use rusqlite::Connection;

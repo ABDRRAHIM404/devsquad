@@ -87,6 +87,15 @@ pub fn init(conn: &Connection) -> DbResult<()> {
             created_at INTEGER NOT NULL,
             expires_at INTEGER NOT NULL
         );
+
+        -- App settings (v0.3.6): simple key-value store, edited from
+        -- the admin UI Settings dialog. First user: the outbound
+        -- proxy (proxy_enabled / proxy_host / proxy_port) that future
+        -- API agents will use. No secrets belong in here.
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         ",
     )
     .map_err(err)?;
@@ -227,6 +236,62 @@ pub fn ensure_rules_channel(conn: &Connection, project_id: i64) -> DbResult<i64>
         post_message(conn, rules_id, "system", "DevSquad", &addendum)?;
     }
     Ok(rules_id)
+}
+
+// ---------------------------------------------------------------- settings
+
+pub fn get_setting(conn: &Connection, key: &str) -> DbResult<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+/// The saved outbound proxy setting. The database is authoritative
+/// (edited in the Settings dialog); environment variables are not
+/// consulted, so what the dialog shows is always what is used.
+/// Missing or unreadable values fall back to the defaults: off,
+/// no host, port 8080.
+pub fn get_proxy_config(conn: &Connection) -> DbResult<crate::proxy::ProxyConfig> {
+    let defaults = crate::proxy::ProxyConfig::default();
+    let enabled = get_setting(conn, "proxy_enabled")?
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(defaults.enabled);
+    let host = get_setting(conn, "proxy_host")?.unwrap_or(defaults.host);
+    let port = get_setting(conn, "proxy_port")?
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p >= 1)
+        .unwrap_or(defaults.port);
+    Ok(crate::proxy::ProxyConfig {
+        enabled,
+        host,
+        port,
+    })
+}
+
+/// Validate then save the proxy setting. Returns the stored config.
+pub fn save_proxy_config(
+    conn: &Connection,
+    config: crate::proxy::ProxyConfig,
+) -> DbResult<crate::proxy::ProxyConfig> {
+    let config = config.validated()?;
+    set_setting(conn, "proxy_enabled", if config.enabled { "1" } else { "0" })?;
+    set_setting(conn, "proxy_host", &config.host)?;
+    set_setting(conn, "proxy_port", &config.port.to_string())?;
+    Ok(config)
 }
 
 // ---------------------------------------------------------------- projects
@@ -1129,5 +1194,71 @@ mod tests {
         assert!(get_task(&conn, task_id).unwrap().is_none());
         assert_eq!(list_tasks(&conn, project_id).unwrap().as_array().unwrap().len(), 0);
         assert!(!delete_task(&conn, task_id).unwrap());
+    }
+
+    #[test]
+    fn proxy_settings_defaults_roundtrip_and_validation() {
+        let conn = test_db();
+        // Fresh database: proxy off, no host, EveryProxy port.
+        let config = get_proxy_config(&conn).unwrap();
+        assert_eq!(config, crate::proxy::ProxyConfig::default());
+        assert_eq!(config.proxy_url(), None);
+
+        // Save an enabled proxy; it round-trips exactly.
+        let saved = save_proxy_config(
+            &conn,
+            crate::proxy::ProxyConfig {
+                enabled: true,
+                host: " 192.168.1.101 ".into(),
+                port: 8080,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.host, "192.168.1.101", "host is trimmed");
+        assert_eq!(get_proxy_config(&conn).unwrap(), saved);
+        assert_eq!(
+            get_proxy_config(&conn).unwrap().proxy_url().as_deref(),
+            Some("http://192.168.1.101:8080")
+        );
+
+        // Turning it off keeps the host saved for next time.
+        save_proxy_config(
+            &conn,
+            crate::proxy::ProxyConfig {
+                enabled: false,
+                host: "192.168.1.101".into(),
+                port: 8080,
+            },
+        )
+        .unwrap();
+        let config = get_proxy_config(&conn).unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.host, "192.168.1.101");
+        assert_eq!(config.proxy_url(), None);
+
+        // Invalid saves are rejected and change nothing.
+        assert!(save_proxy_config(
+            &conn,
+            crate::proxy::ProxyConfig {
+                enabled: true,
+                host: "".into(),
+                port: 8080,
+            },
+        )
+        .is_err());
+        assert!(save_proxy_config(
+            &conn,
+            crate::proxy::ProxyConfig {
+                enabled: true,
+                host: "user:pass@192.168.1.101".into(),
+                port: 8080,
+            },
+        )
+        .is_err());
+        assert_eq!(get_proxy_config(&conn).unwrap().host, "192.168.1.101");
+
+        // Re-running init (a restart) keeps the saved settings.
+        init(&conn).unwrap();
+        assert_eq!(get_proxy_config(&conn).unwrap().host, "192.168.1.101");
     }
 }

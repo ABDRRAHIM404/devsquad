@@ -290,6 +290,95 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !$("modal").classList.contains("hidden")) closeModal(null);
 });
 
+// ------------------------------------------------------------- settings
+// Outbound proxy for API agents (EveryProxy on the phone at home).
+// The dialog is outside every polled list, so polling never touches
+// it while it is open.
+function settingsValues() {
+  return {
+    enabled: $("settings-proxy-enabled").checked,
+    host: $("settings-proxy-host").value.trim(),
+    port: Number($("settings-proxy-port").value) || 8080,
+  };
+}
+
+function showSettingsResult(text, ok) {
+  const box = $("settings-test-result");
+  box.textContent = text;
+  box.classList.remove("hidden");
+  box.classList.toggle("bad", !ok);
+}
+
+function closeSettings() {
+  $("settings-dialog").classList.add("hidden");
+}
+
+$("open-settings").onclick = async () => {
+  $("settings-test-result").classList.add("hidden");
+  try {
+    const settings = await api("/api/settings");
+    $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
+    $("settings-proxy-host").value = settings.proxy.host || "";
+    $("settings-proxy-port").value = settings.proxy.port || 8080;
+  } catch (error) {
+    showToast(`Could not load settings: ${error.message}`);
+    return;
+  }
+  $("settings-dialog").classList.remove("hidden");
+  $("settings-proxy-host").focus();
+};
+
+$("settings-cancel").onclick = closeSettings;
+$("settings-dialog").addEventListener("mousedown", (event) => {
+  if (event.target === $("settings-dialog")) closeSettings();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("settings-dialog").classList.contains("hidden")) {
+    closeSettings();
+  }
+});
+
+$("settings-test").onclick = async () => {
+  const button = $("settings-test");
+  button.disabled = true;
+  showSettingsResult("Testing…", true);
+  try {
+    // Test what is typed right now, saved or not, on or off.
+    const result = await api("/api/settings/proxy/test", {
+      method: "POST",
+      body: JSON.stringify(settingsValues()),
+    });
+    showSettingsResult(
+      result.reachable ? `✅ ${result.message}` : `❌ ${result.message}`,
+      result.reachable,
+    );
+  } catch (error) {
+    showSettingsResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$("settings-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const button = $("settings-save");
+  button.disabled = true;
+  try {
+    const settings = await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ proxy: settingsValues() }),
+    });
+    closeSettings();
+    showToast(settings.proxy.enabled
+      ? `Proxy on: ${settings.proxy_url}`
+      : "Proxy off — direct connection");
+  } catch (error) {
+    showSettingsResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
 // ------------------------------------------------------------------ projects
 
 function renderProjects() {

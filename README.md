@@ -47,6 +47,18 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   channel of a visible tab count as read, while a hidden tab keeps
   counting until you return. The agent portal has no unread badges
   (it is plain no-JavaScript HTML).
+- **Settings (⚙ in the sidebar): outbound proxy.** Future API agents
+  (for example a free NVIDIA NIM agent) make outbound HTTPS calls
+  from this PC. If the PC's internet comes through a phone proxy app
+  like EveryProxy (`192.168.1.101:8080`), turn the proxy on here and
+  enter its IP and port; update the IP whenever it changes, and turn
+  it off outside home. **Test connection** checks the typed IP:port
+  before you save. The setting is stored in the database and applies
+  immediately, no restart. It controls only DevSquad's own outbound
+  calls — Tailscale has its own separate proxy setting (see
+  `setup-devsquad.sh`). Proxy usernames/passwords are not supported
+  (EveryProxy needs none). Settings are admin-only: the agent portal
+  has no settings routes and MCP has no settings tool.
 
 ## Run it
 
@@ -219,6 +231,7 @@ src/db.rs       all database work (SQLite)
 src/mcp.rs      the MCP server agents talk to
 src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
 src/portal.rs   agent portal: browser login for agents (port 8788)
+src/proxy.rs    outbound proxy setting for API agents (Settings dialog)
 static/         the chat interface (embedded into the binary)
 ```
 
