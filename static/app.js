@@ -119,13 +119,21 @@ function showToast(message) {
 // of field values, or null when cancelled.
 let modalResolve = null;
 
-function askForm(title, fields, submitLabel = "Create") {
+function askForm(title, fields, submitLabel = "Create", options = {}) {
   return new Promise((resolve) => {
     modalResolve = resolve;
     $("modal-title").textContent = title;
-    $("modal-submit").textContent = submitLabel;
+    const submit = $("modal-submit");
+    submit.textContent = submitLabel;
+    submit.classList.toggle("danger", !!options.danger);
     const box = $("modal-fields");
     box.innerHTML = "";
+    if (options.note) {
+      const note = document.createElement("p");
+      note.className = "modal-note";
+      note.textContent = options.note;
+      box.appendChild(note);
+    }
     for (const field of fields) {
       const wrap = document.createElement("div");
       wrap.className = "modal-field";
@@ -137,12 +145,21 @@ function askForm(title, fields, submitLabel = "Create") {
       control.name = field.name;
       control.placeholder = field.placeholder || "";
       control.required = !!field.required;
+      control.value = field.value || "";
+      if (field.maxLength) control.maxLength = field.maxLength;
       if (field.textarea) control.rows = 3;
       wrap.append(label, control);
       box.appendChild(wrap);
     }
     $("modal").classList.remove("hidden");
-    box.querySelector("input, textarea")?.focus();
+    const first = box.querySelector("input, textarea");
+    if (first) {
+      first.focus();
+      // Prefilled edit forms: caret at the end, ready to tweak.
+      first.setSelectionRange?.(first.value.length, first.value.length);
+    } else {
+      submit.focus();
+    }
   });
 }
 
@@ -521,9 +538,9 @@ async function loadTasks() {
       html += `<div class="submission">${escapeHtml(task.submission)}</div>`;
     }
     div.innerHTML = html;
+    const actions = document.createElement("div");
+    actions.className = "task-actions";
     if (task.status === "review") {
-      const actions = document.createElement("div");
-      actions.className = "task-actions";
       const approve = document.createElement("button");
       approve.className = "approve";
       approve.textContent = "Approve";
@@ -533,10 +550,52 @@ async function loadTasks() {
       sendBack.textContent = "Send back";
       sendBack.onclick = () => setTaskStatus(task.id, "building");
       actions.append(approve, sendBack);
-      div.appendChild(actions);
     }
+    const edit = document.createElement("button");
+    edit.className = "edit-task";
+    edit.textContent = "✎ Edit";
+    edit.setAttribute("aria-label", `Edit task #${task.id}`);
+    edit.title = "Edit this task";
+    edit.onclick = () => editTask(task);
+    const del = document.createElement("button");
+    del.className = "delete-task";
+    del.textContent = "🗑 Delete";
+    del.setAttribute("aria-label", `Delete task #${task.id}`);
+    del.title = "Delete this task";
+    del.onclick = () => deleteTask(task);
+    actions.append(edit, del);
+    div.appendChild(actions);
     list.appendChild(div);
   }
+}
+
+// Edit/delete are human-only. The dialog lives outside the task
+// list, so polling re-renders can never clobber what is being typed.
+async function editTask(task) {
+  const values = await askForm(`Edit task #${task.id}`, [
+    { name: "title", label: "Task title", required: true, value: task.title, maxLength: 200 },
+    { name: "description", label: "Description (optional)", textarea: true, value: task.description, maxLength: 5000 },
+  ], "Save");
+  if (!values?.title) return;
+  try {
+    await api(`/api/tasks/${task.id}`, {
+      method: "PATCH",
+      body: JSON.stringify(values),
+    });
+    await loadTasks();
+  } catch (error) { showToast(error.message); }
+}
+
+async function deleteTask(task) {
+  const values = await askForm(`Delete task #${task.id}?`, [], "Delete", {
+    danger: true,
+    note: `"${task.title}" will be removed for everyone. This cannot be undone.`,
+  });
+  if (!values) return;
+  try {
+    await api(`/api/tasks/${task.id}`, { method: "DELETE" });
+    await loadTasks();
+  } catch (error) { showToast(error.message); }
 }
 
 async function setTaskStatus(taskId, status) {

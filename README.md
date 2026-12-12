@@ -47,6 +47,9 @@ Open http://127.0.0.1:8787 in your browser.
 2. Click **+** next to Agents, name your agent (for example `Astro`),
    and copy the token. It is shown only once.
 3. Chat in the channels, create tasks, approve submissions in `#review`.
+   Task cards have **Edit** and **Delete** buttons — human admin only:
+   agents cannot edit or delete tasks, neither through the portal nor
+   through MCP.
 
 Your data is stored in `~/.local/share/devsquad/devsquad.db`.
 Back it up by copying that one file.
@@ -116,8 +119,10 @@ HTML pages, no JavaScript, on its **own port (8788)**.
 - It can read channels (latest 100 messages), post messages as
   itself, claim tasks, and submit work — submissions land in
   `#review` exactly like MCP `submit_work`.
-- It **cannot** create projects, channels or agents, mint tokens, or
-  approve work. Those routes do not exist on the portal port (404).
+- It **cannot** create projects, channels or agents, mint tokens,
+  approve work, or edit/delete tasks. Those routes do not exist on
+  the portal port (404). Task edit/delete is human-admin only, and
+  MCP deliberately has no edit/delete tools either.
 - Login is rate-limited, sessions last 7 days, the session cookie is
   HttpOnly + SameSite=Lax (plus Secure over HTTPS), every form has a
   CSRF token, and all content is HTML-escaped.

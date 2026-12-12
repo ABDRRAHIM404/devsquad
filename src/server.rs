@@ -239,6 +239,35 @@ fn route(
                 Err(e) => json_err(400, &e),
             }
         }
+        // Edit/delete are human admin only: these routes exist solely
+        // on this private admin port. The agent portal has no such
+        // routes and MCP has no such tools, by design.
+        (Method::Patch, ["api", "tasks", task_id])
+        | (Method::Put, ["api", "tasks", task_id]) => {
+            let Some(task_id) = parse_id(task_id) else {
+                return json_err(400, "bad task id");
+            };
+            let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+            let description = body
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match db::update_task(&conn, task_id, title, description) {
+                Ok(Some(task)) => json_ok(task),
+                Ok(None) => json_err(404, "task not found"),
+                Err(e) => json_err(400, &e),
+            }
+        }
+        (Method::Delete, ["api", "tasks", task_id]) => {
+            let Some(task_id) = parse_id(task_id) else {
+                return json_err(400, "bad task id");
+            };
+            match db::delete_task(&conn, task_id) {
+                Ok(true) => json_ok(json!({ "ok": true, "deleted": task_id })),
+                Ok(false) => json_err(404, "task not found"),
+                Err(e) => json_err(500, &e),
+            }
+        }
 
         // --------------------------------------------------------- agents
         (Method::Get, ["api", "projects", project_id, "agents"]) => {

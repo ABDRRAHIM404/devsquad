@@ -536,20 +536,34 @@ pub fn get_channel(
 
 // ------------------------------------------------------------------- tasks
 
+/// Shared validation for creating and editing a task, so both paths
+/// enforce exactly the same rules. Returns the trimmed fields.
+fn validate_task_fields<'a>(title: &'a str, description: &'a str) -> DbResult<(&'a str, &'a str)> {
+    let title = title.trim();
+    let description = description.trim();
+    if title.is_empty() {
+        return Err("task title is empty".into());
+    }
+    if title.chars().count() > 200 {
+        return Err("task title is too long (max 200 characters)".into());
+    }
+    if description.chars().count() > 5000 {
+        return Err("task description is too long (max 5000 characters)".into());
+    }
+    Ok((title, description))
+}
+
 pub fn create_task(
     conn: &Connection,
     project_id: i64,
     title: &str,
     description: &str,
 ) -> DbResult<i64> {
-    let title = title.trim();
-    if title.is_empty() {
-        return Err("task title is empty".into());
-    }
+    let (title, description) = validate_task_fields(title, description)?;
     conn.execute(
         "INSERT INTO tasks (project_id, title, description, status, created_at, updated_at)
          VALUES (?1, ?2, ?3, 'todo', ?4, ?4)",
-        params![project_id, title, description.trim(), now()],
+        params![project_id, title, description, now()],
     )
     .map_err(err)?;
     Ok(conn.last_insert_rowid())
@@ -586,6 +600,66 @@ pub fn list_tasks(conn: &Connection, project_id: i64) -> DbResult<Value> {
         out.push(row.map_err(err)?);
     }
     Ok(Value::Array(out))
+}
+
+/// One task as JSON, same shape as `list_tasks` entries.
+pub fn get_task(conn: &Connection, task_id: i64) -> DbResult<Option<Value>> {
+    conn.query_row(
+        "SELECT t.id, t.project_id, t.title, t.description, t.status,
+                t.submission, t.created_at, t.updated_at, a.name
+         FROM tasks t
+         LEFT JOIN agents a ON a.id = t.assignee_agent_id
+         WHERE t.id = ?1",
+        params![task_id],
+        |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "project_id": row.get::<_, i64>(1)?,
+                "title": row.get::<_, String>(2)?,
+                "description": row.get::<_, String>(3)?,
+                "status": row.get::<_, String>(4)?,
+                "submission": row.get::<_, String>(5)?,
+                "created_at": row.get::<_, i64>(6)?,
+                "updated_at": row.get::<_, i64>(7)?,
+                "assignee": row.get::<_, Option<String>>(8)?,
+            }))
+        },
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Human-only edit (admin API): title + description only. Status,
+/// assignee and submission are untouched, so editing a task that is
+/// being built or is in review is safe. `Ok(None)` = no such task.
+pub fn update_task(
+    conn: &Connection,
+    task_id: i64,
+    title: &str,
+    description: &str,
+) -> DbResult<Option<Value>> {
+    let (title, description) = validate_task_fields(title, description)?;
+    let changed = conn
+        .execute(
+            "UPDATE tasks SET title = ?1, description = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![title, description, now(), task_id],
+        )
+        .map_err(err)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_task(conn, task_id)
+}
+
+/// Human-only delete (admin API). Nothing references tasks, so a
+/// claimed or in-review task simply disappears. Returns false when
+/// there was no such task.
+pub fn delete_task(conn: &Connection, task_id: i64) -> DbResult<bool> {
+    let changed = conn
+        .execute("DELETE FROM tasks WHERE id = ?1", params![task_id])
+        .map_err(err)?;
+    Ok(changed > 0)
 }
 
 pub fn project_of_task(conn: &Connection, task_id: i64) -> DbResult<Option<i64>> {
@@ -733,5 +807,44 @@ mod tests {
         assert_eq!(review_messages.as_array().unwrap().len(), 1);
         set_task_status(&conn, task_id, "done").unwrap();
         assert_eq!(list_tasks(&conn, project_id).unwrap()[0]["status"], "done");
+    }
+
+    #[test]
+    fn edit_and_delete_task() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let (agent_id, _) = create_agent(&conn, "Astro").unwrap();
+        add_agent_to_project(&conn, project_id, agent_id).unwrap();
+        let task_id = create_task(&conn, project_id, "Old title", "old notes").unwrap();
+        claim_task(&conn, task_id, agent_id).unwrap();
+        submit_work(&conn, task_id, agent_id, "Astro", "ready").unwrap();
+
+        // Edit keeps status, assignee and submission; trims whitespace.
+        let updated = update_task(&conn, task_id, "  New title  ", "  new notes ")
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated["title"], "New title");
+        assert_eq!(updated["description"], "new notes");
+        assert_eq!(updated["status"], "review");
+        assert_eq!(updated["assignee"], "Astro");
+        assert_eq!(updated["submission"], "ready");
+
+        // Validation matches create: empty / over-long title rejected,
+        // and the stored task is unchanged afterwards.
+        assert!(update_task(&conn, task_id, "   ", "").is_err());
+        assert!(update_task(&conn, task_id, &"x".repeat(201), "").is_err());
+        assert!(update_task(&conn, task_id, "ok", &"x".repeat(5001)).is_err());
+        assert!(create_task(&conn, project_id, &"x".repeat(201), "").is_err());
+        assert_eq!(get_task(&conn, task_id).unwrap().unwrap()["title"], "New title");
+
+        // Unknown ids: update -> None, delete -> false.
+        assert!(update_task(&conn, 9999, "Nope", "").unwrap().is_none());
+        assert!(!delete_task(&conn, 9999).unwrap());
+
+        // Deleting an in-review claimed task removes it cleanly.
+        assert!(delete_task(&conn, task_id).unwrap());
+        assert!(get_task(&conn, task_id).unwrap().is_none());
+        assert_eq!(list_tasks(&conn, project_id).unwrap().as_array().unwrap().len(), 0);
+        assert!(!delete_task(&conn, task_id).unwrap());
     }
 }
