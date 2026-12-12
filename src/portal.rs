@@ -368,12 +368,12 @@ fn format_ts(ts: i64) -> String {
 
 // Liquid-glass skin matching the admin UI. Still plain server-rendered
 // HTML with no JavaScript, so browser agents can read and click it.
-const STYLE: &str = "body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;max-width:760px;margin:2rem auto;padding:1.6rem 1.8rem;line-height:1.55;color:#f2f4ff;border-radius:26px;background:linear-gradient(160deg,rgba(52,56,105,.88),rgba(28,31,64,.86));border:1px solid rgba(255,255,255,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 24px 60px rgba(2,6,24,.55)}\
+const STYLE: &str = "body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;max-width:760px;margin:2rem auto;padding:1.6rem 1.8rem;line-height:1.55;color:#f2f4ff;border-radius:26px;background:linear-gradient(160deg,rgba(52,56,105,.88),rgba(28,31,64,.86));border:1px solid rgba(255,255,255,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.35),0 10px 24px rgba(2,6,24,.45)}\
 html{background:radial-gradient(900px 600px at 10% -10%,#3b2d7a,transparent 60%),radial-gradient(800px 600px at 105% 10%,#0e5a6d,transparent 55%),radial-gradient(700px 700px at 55% 115%,#6d1e4f,transparent 55%),linear-gradient(150deg,#14142b,#101827 55%,#0d1b26);min-height:100%}\
 h1,h2{color:#fff}a{color:#93c5fd;font-weight:600}textarea,input[type=password]{width:100%;padding:.7rem .9rem;font:inherit;box-sizing:border-box;border-radius:15px;border:1px solid rgba(255,255,255,.3);background:rgba(255,255,255,.1);color:#fff;outline:none}\
 textarea:focus,input[type=password]:focus{border-color:rgba(196,181,253,.85);box-shadow:0 0 0 4px rgba(139,92,246,.25)}\
-button{padding:.6rem 1.2rem;font:inherit;font-weight:650;cursor:pointer;border-radius:14px;border:1px solid rgba(255,255,255,.38);background:linear-gradient(135deg,#8b5cf6,#2563eb);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 8px 20px rgba(79,70,229,.4)}\
-button:hover{filter:brightness(1.12)}.msg{border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:.7rem 1rem;margin:.7rem 0;background:linear-gradient(155deg,rgba(255,255,255,.15),rgba(255,255,255,.05));box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}\
+button{padding:.6rem 1.2rem;font:inherit;font-weight:650;cursor:pointer;border-radius:14px;border:1px solid rgba(255,255,255,.38);background:linear-gradient(135deg,#8b5cf6,#2563eb);color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(79,70,229,.38)}\
+button:hover{background:linear-gradient(135deg,#a78bfa,#3b82f6)}.msg{border:1px solid rgba(255,255,255,.2);border-radius:18px;padding:.7rem 1rem;margin:.7rem 0;background:linear-gradient(155deg,rgba(255,255,255,.15),rgba(255,255,255,.05));box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}\
 .msg .meta{color:rgba(226,232,255,.62);font-size:.85em}.msg .body{white-space:pre-wrap;word-break:break-word}\
 .error{color:#fda4af;font-weight:650}.note{background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.18);border-radius:16px;padding:.9rem 1.1rem}\
 li{margin:.4rem 0}label{font-weight:650}";

@@ -667,14 +667,20 @@ $("toggle-panel").onclick = () => {
   } catch (error) {
     showToast(`Could not load DevSquad: ${error.message}`);
   }
-  // Poll for new messages, tasks and agent activity.
+  // Poll for new messages, tasks and agent activity. Cheap by
+  // design: skipped while the tab is hidden, never overlapping,
+  // fetches in parallel, and each loader early-returns without
+  // touching the DOM when nothing changed.
+  let polling = false;
   setInterval(async () => {
+    if (polling || document.hidden) return;
+    polling = true;
     try {
-      await loadMessages();
-      await loadTasks();
-      await loadAgents();
+      await Promise.all([loadMessages(), loadTasks(), loadAgents()]);
     } catch (_) {
       // Server briefly unreachable; try again next tick.
+    } finally {
+      polling = false;
     }
-  }, 3000);
+  }, 4000);
 })();
