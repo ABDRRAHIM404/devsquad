@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DevSquad</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+  <!-- Left: projects and channels -->
+  <aside id="sidebar">
+    <div class="brand">DevSquad</div>
+
+    <div class="side-heading">
+      <span>Projects</span>
+      <button id="new-project" title="New project">+</button>
+    </div>
+    <nav id="project-list"></nav>
+
+    <div class="side-heading">
+      <span>Channels</span>
+      <button id="new-channel" title="New channel">+</button>
+    </div>
+    <nav id="channel-list"></nav>
+  </aside>
+
+  <!-- Middle: the group chat -->
+  <main id="chat">
+    <header id="chat-header">
+      <span id="chat-title">Pick a project</span>
+      <span id="chat-purpose"></span>
+    </header>
+    <div id="messages"></div>
+    <form id="message-form">
+      <input id="message-input" type="text" placeholder="Message…  (mention an agent with @Name)"
+             autocomplete="off" disabled>
+      <button type="submit" disabled>Send</button>
+    </form>
+  </main>
+
+  <!-- Right: tasks and agents -->
+  <aside id="panel">
+    <div class="side-heading">
+      <span>Tasks</span>
+      <button id="new-task" title="New task">+</button>
+    </div>
+    <div id="task-list"></div>
+
+    <div class="side-heading">
+      <span>Agents</span>
+      <button id="new-agent" title="New agent">+</button>
+    </div>
+    <div id="agent-list"></div>
+  </aside>
+</div>
+
+<!-- Token dialog: shown once when an agent is created -->
+<div id="token-dialog" class="hidden">
+  <div class="dialog-box">
+    <h2>Agent created</h2>
+    <p>Copy this token now. It is shown only once.<br>
+       Give it to the agent so it can connect to DevSquad.</p>
+    <code id="token-value"></code>
+    <div class="dialog-actions">
+      <button id="token-copy">Copy token</button>
+      <button id="token-close">Done</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

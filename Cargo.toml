@@ -1,0 +1,17 @@
+[package]
+name = "devsquad"
+version = "0.1.0"
+edition = "2021"
+description = "DevSquad — local app where you and your AI agents work on projects together"
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde_json = "1"
+tiny_http = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

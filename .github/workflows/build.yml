@@ -1,0 +1,35 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Test and build Linux binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (with musl target for a static binary)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary (static, runs on any Linux)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: devsquad-linux-x86_64
+          path: target/x86_64-unknown-linux-musl/release/devsquad
+          if-no-files-found: error
