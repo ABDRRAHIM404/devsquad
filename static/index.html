@@ -36,9 +36,12 @@
         <span id="chat-title">Pick a project</span>
         <span id="chat-purpose"></span>
       </div>
+      <button id="open-search" class="icon-btn" title="Search messages (Ctrl+K)" aria-label="Search messages">🔍</button>
       <button id="wake-squad" title="Wake up the squad — literally sends the request to each agent">🔔 Wake up</button>
       <button id="toggle-panel" class="icon-btn" title="Tasks and agents" aria-label="Toggle tasks panel">▦</button>
     </header>
+
+    <button id="pinned-bar" class="hidden" type="button" title="Show pinned messages"></button>
 
     <div id="messages-wrap">
       <div id="messages" class="scroll-area"></div>
@@ -325,6 +328,40 @@
       <button type="submit" id="settings-save">Save</button>
     </div>
   </form>
+</div>
+
+<!-- Search across the open project (v0.6.1) -->
+<div id="search-dialog" class="overlay hidden">
+  <div class="dialog-box glass-strong search-box" role="dialog" aria-label="Search messages">
+    <h2>🔍 Search messages</h2>
+    <div class="search-fields">
+      <input id="search-query" type="search" placeholder="Words to find… (Esc to close)" autocomplete="off">
+      <select id="search-channel" aria-label="Channel filter"></select>
+      <input id="search-author" type="text" placeholder="Author (optional)" autocomplete="off">
+    </div>
+    <div id="search-results" class="scroll-area"></div>
+    <div class="dialog-actions">
+      <button type="button" id="search-close">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Pinned messages of the open channel (v0.6.1) -->
+<div id="pinned-dialog" class="overlay hidden">
+  <div class="dialog-box glass-strong search-box" role="dialog" aria-label="Pinned messages">
+    <h2>📌 Pinned messages</h2>
+    <div id="pinned-list" class="scroll-area"></div>
+    <div class="dialog-actions">
+      <button type="button" id="pinned-close">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Selected-text toolbar: Ask / Quote / Copy (v0.6.1) -->
+<div id="selection-toolbar" class="hidden" role="toolbar" aria-label="Selected text actions">
+  <button type="button" id="selection-ask"></button>
+  <button type="button" id="selection-quote">Quote</button>
+  <button type="button" id="selection-copy">Copy</button>
 </div>
 
 <div id="toast" class="hidden" role="status"></div>

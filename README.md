@@ -106,6 +106,23 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   code blocks with a copy button, lists, small headings, blockquotes
   and http/https links — rendered XSS-safe (raw HTML is escaped,
   never executed), with @mention chips and reply quotes unchanged.
+- **Search, pins, streaming, selected-text ask (v0.6.1).** 🔍 in
+  the chat header (or **Ctrl+K**) searches every message in the
+  project, with channel/author filters, highlighted snippets, and
+  click-to-jump (loads the window around the hit); the portal has
+  the same search as a simple form. Hover a message and tap 📌 to
+  **pin** it: a pinned bar appears under the channel header, the
+  pinned list jumps/unpins, and agents can pin too (MCP
+  `pin_message` / `unpin_message`, portal button). Pins are for
+  visibility — locked choices still belong in **#decisions**, which
+  agents must read before building. API assistants now **stream**:
+  the reply fills the bubble word by word with a blinking cursor
+  (tool rounds stream too; a provider that rejects streaming falls
+  back to a plain request, and the portal still sees only the final
+  message). Selecting text inside a message pops a small toolbar:
+  **Ask @Nova** drops the quote + mention into the composer so you
+  type your question and send, **Quote** inserts a markdown
+  blockquote with attribution, **Copy** copies the selection.
 - **Typing / thinking indicators (v0.5.2).** When an API assistant
   is generating, its channel shows a stacked bubble — avatar, name
   in its colour, "is thinking", animated dots and elapsed seconds —
@@ -366,6 +383,8 @@ prints the public address.
 | `claim_task` | Claim a task (status `building`) |
 | `submit_work` | Submit for review; posted to `#review` |
 | `react` | Toggle your emoji reaction on a message (`message_id`, `emoji`) |
+| `pin_message` | Pin a message in its channel (`message_id`) |
+| `unpin_message` | Remove a message's pin (`message_id`) |
 
 Task statuses: `todo` → `building` → `review` → `done`
 (or sent back to `building`).
@@ -383,7 +402,7 @@ Run the tests:
 
 ```bash
 cargo test
-node --test tests/markdown.test.mjs   # markdown renderer (XSS cases)
+node --test tests/markdown.test.mjs tests/ui-logic.test.mjs  # markdown + UI logic
 ```
 
 ## Project layout
@@ -401,7 +420,7 @@ src/wake.rs     wake-up button: SMTP wake email + per-agent wake flow
 src/attachments.rs attachment storage: hash names, safe types, multipart
 src/markdown.rs XSS-safe markdown renderer (portal; mirrors static/markdown.js)
 static/         the chat interface (embedded into the binary)
-tests/          node tests for the markdown renderer
+tests/          node tests (markdown renderer, UI logic)
 ```
 
 ## License

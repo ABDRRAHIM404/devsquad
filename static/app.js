@@ -647,7 +647,7 @@ async function refreshChannels() {
   if (projectId !== state.projectId) return; // switched meanwhile
   const signature = JSON.stringify(channels.map((c) => [
     c.id, c.name, c.purpose, c.message_count, c.latest_message_id,
-    c.latest_author_name, c.latest_author_type,
+    c.latest_author_name, c.latest_author_type, c.pinned_count,
   ])) + `|open:${state.channelId}|hidden:${document.hidden}`;
   if (signature === state.channelsSignature) return;
   state.channelsSignature = signature;
@@ -656,6 +656,7 @@ async function refreshChannels() {
   computeUnread();
   renderChannels();
   renderProjects();
+  updatePinnedBar();
   if (JSON.stringify(state.unreadByAgent) !== agentUnreadBefore) {
     state.agentsSignature = ""; // force agent cards to show/hide dots
     renderAgents();
@@ -683,6 +684,7 @@ async function openChannel(channelId) {
   $("message-form").querySelector("button[type=submit]").disabled = false;
   $("attach-button").disabled = false;
   closeMentionDropdown();
+  updatePinnedBar();
   await Promise.all([loadMessages(true), loadPresence().catch(() => {})]);
   renderPresence();
   // Opening a channel reads it: clear its badge (and agent dots).
@@ -830,6 +832,8 @@ function messageNode(message, animate) {
     : "";
   const edited = message.edited_at && !message.deleted
     ? `<span class="edited-label">(edited)</span>` : "";
+  const pinnedMark = message.pinned
+    ? `<span class="pinned-mark" title="Pinned${message.pinned_by ? ` by ${escapeAttr(message.pinned_by)}` : ""}">📌</span>` : "";
   const bodyHtml = message.deleted
     ? `<span class="deleted-text">message deleted</span>`
     : renderBody(message.body);
@@ -840,6 +844,7 @@ function messageNode(message, animate) {
       <button type="button" data-action="react" title="Add reaction" aria-label="Add reaction">😊</button>
       <button type="button" data-action="copy" title="Copy message" aria-label="Copy message">⧉</button>
       <button type="button" data-action="reply" title="Reply" aria-label="Reply">↩</button>
+      <button type="button" data-action="pin" title="${message.pinned ? "Unpin message" : "Pin message"}" aria-label="${message.pinned ? "Unpin message" : "Pin message"}">📌</button>
       ${mine ? `<button type="button" data-action="edit" title="Edit message" aria-label="Edit message">✎</button>` : ""}
       <button type="button" data-action="delete" class="danger" title="Delete message" aria-label="Delete message">🗑</button>
     </div>`;
@@ -850,7 +855,7 @@ function messageNode(message, animate) {
         <span class="author${clickable ? " clickable" : ""}" style="color:${profile.text}"
           ${clickable ? `data-mention="${escapeAttr(message.author_name)}" title="Mention @${escapeAttr(message.author_name)}"` : ""}
         >${escapeHtml(message.author_name)}</span>
-        <span class="time">${formatTime(message.created_at)}</span>${edited}
+        <span class="time">${formatTime(message.created_at)}</span>${edited}${pinnedMark}
       </div>
       <div class="bubble">${quote}<div class="message-body">${bodyHtml}</div>${attachmentsHtml(message)}${reactionsHtml(message)}</div>
     </div>${actions}`;
@@ -983,6 +988,7 @@ messagesBox.addEventListener("click", (event) => {
   if (button.dataset.action === "react") openReactionPicker(message, node);
   else if (button.dataset.action === "copy") copyMessage(message);
   else if (button.dataset.action === "reply") setReplyTo(message);
+  else if (button.dataset.action === "pin") togglePin(message);
   else if (button.dataset.action === "edit") startEditMessage(message, node);
   else if (button.dataset.action === "delete") deleteMessage(message);
 });
@@ -1433,9 +1439,12 @@ function renderPresence() {
   const rows = state.presence.filter((row) => row.channel_id === state.channelId);
   for (const row of rows) {
     const profile = profileFor(row.agent_name, "agent");
-    const verb = row.label
-      ? `is ${row.label.replace(/…$/, "")}`
-      : row.kind === "thinking" ? "is thinking" : "is typing";
+    const streaming = !!(row.partial && row.partial.trim());
+    const verb = streaming
+      ? "is writing"
+      : row.label
+        ? `is ${row.label.replace(/…$/, "")}`
+        : row.kind === "thinking" ? "is thinking" : "is typing";
     const div = document.createElement("div");
     div.className = "message presence-bubble";
     div.setAttribute("role", "status");
@@ -1449,10 +1458,12 @@ function renderPresence() {
             title="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</span>
           <span class="time presence-elapsed" data-started-at="${row.started_at}">${presenceElapsedText(row.started_at)}</span>
         </div>
-        <div class="bubble typing-bubble">
+        ${streaming
+          ? `<div class="bubble stream-bubble"><div class="message-body">${renderBody(row.partial)}<span class="stream-cursor" aria-hidden="true"></span></div></div>`
+          : `<div class="bubble typing-bubble">
           <span>${escapeHtml(row.agent_name)} ${verb}</span>
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-        </div>
+        </div>`}
       </div>`;
     messagesBox.appendChild(div);
   }
@@ -2094,6 +2105,269 @@ $("toggle-panel").onclick = () => {
   $("sidebar").classList.remove("open");
 };
 
+// ------------------------------------------------- search, pins, selection
+// v0.6.1: 🔍 search UI (Ctrl+K), 📌 pinned bar/list, and the
+// selected-text Ask/Quote/Copy toolbar (like Muse chat).
+
+function escapeHtmlText(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
+// Escape text, wrapping case-insensitive query matches in <mark>.
+// Pure (no DOM), unit-tested.
+function highlightText(text, query) {
+  const q = String(query || "").trim();
+  const raw = String(text ?? "");
+  if (!q) return escapeHtmlText(raw);
+  const lower = raw.toLowerCase();
+  const needle = q.toLowerCase();
+  let out = "";
+  let at = 0;
+  for (;;) {
+    const found = lower.indexOf(needle, at);
+    if (found === -1) break;
+    out += escapeHtmlText(raw.slice(at, found));
+    out += `<mark>${escapeHtmlText(raw.slice(found, found + q.length))}</mark>`;
+    at = found + q.length;
+  }
+  return out + escapeHtmlText(raw.slice(at));
+}
+
+// Markdown blockquote with author attribution for a selection.
+// Pure, unit-tested. With askName, prefixes "@Name" so sending
+// triggers that API assistant with the quoted context.
+function quoteSelectionText(author, text, askName) {
+  const quoted = String(text || "").trim().split("\n")
+    .map((line) => `> ${line}`).join("\n");
+  const attribution = `> — **${author}**`;
+  const block = `${quoted}\n${attribution}`;
+  return askName ? `@${askName}\n${block}\n\n` : `${block}\n\n`;
+}
+
+function updatePinnedBar() {
+  const bar = $("pinned-bar");
+  const channel = state.channels.find((c) => c.id === state.channelId);
+  const count = channel?.pinned_count || 0;
+  if (!channel || count === 0) {
+    bar.classList.add("hidden");
+    bar.textContent = "";
+    return;
+  }
+  bar.textContent = `📌 ${count} pinned message${count === 1 ? "" : "s"} in #${channel.name} — tap to view`;
+  bar.classList.remove("hidden");
+}
+
+async function togglePin(message) {
+  try {
+    const result = await api(`/api/messages/${message.id}/pin`, {
+      method: "POST",
+      body: JSON.stringify({ pinned: !message.pinned }),
+    });
+    message.pinned = result.pinned;
+    message.pinned_by = result.pinned ? "You" : "";
+    messagesBox.querySelector(`[data-message-id="${message.id}"]`)
+      ?.replaceWith(messageNode(message, false));
+    state.channelsSignature = "";
+    await refreshChannels();
+    showToast(result.pinned ? "📌 Message pinned" : "Message unpinned");
+  } catch (error) { showToast(error.message); }
+}
+
+async function openPinnedList() {
+  if (!state.channelId) return;
+  const channelId = state.channelId;
+  try {
+    const { pinned } = await api(`/api/channels/${channelId}/pinned`);
+    const list = $("pinned-list");
+    list.innerHTML = "";
+    if (!pinned || pinned.length === 0) {
+      list.innerHTML = '<div class="empty-note">No pinned messages in this channel yet. Hover a message and tap 📌.</div>';
+    }
+    for (const message of pinned || []) {
+      const item = document.createElement("div");
+      item.className = "search-result";
+      const snippet = String(message.body || "").replace(/\s+/g, " ").slice(0, 220);
+      item.innerHTML = `
+        ${avatarHtml(message.author_name, message.author_type, false)}
+        <div class="search-result-main">
+          <div class="meta"><span class="author" style="color:${profileFor(message.author_name, message.author_type).text}">${escapeHtml(message.author_name)}</span>
+          <span class="time">${formatTime(message.created_at)}</span>
+          <span class="time">pinned by ${escapeHtml(message.pinned_by || "?")}</span></div>
+          <div class="search-snippet">${escapeHtml(snippet)}</div>
+        </div>
+        <button type="button" class="pinned-unpin" title="Unpin">Unpin</button>`;
+      item.onclick = () => {
+        $("pinned-dialog").classList.add("hidden");
+        jumpToMessage(message.id);
+      };
+      item.querySelector(".pinned-unpin").onclick = async (event) => {
+        event.stopPropagation();
+        state.messagesById[message.id] = message;
+        await togglePin(message);
+        openPinnedList();
+      };
+      list.appendChild(item);
+    }
+    $("pinned-dialog").classList.remove("hidden");
+  } catch (error) { showToast(error.message); }
+}
+$("pinned-bar").onclick = openPinnedList;
+$("pinned-close").onclick = () => $("pinned-dialog").classList.add("hidden");
+
+// --- search dialog
+let searchTimer = null;
+function openSearch() {
+  if (!state.projectId) return showToast("Pick a project first.");
+  const select = $("search-channel");
+  select.innerHTML = '<option value="">All channels</option>'
+    + state.channels.map((c) =>
+      `<option value="${c.id}"${c.id === state.channelId ? " selected" : ""}>#${escapeHtml(c.name)}</option>`).join("");
+  $("search-dialog").classList.remove("hidden");
+  $("search-query").focus();
+  $("search-query").select();
+  runSearch();
+}
+function closeSearch() {
+  $("search-dialog").classList.add("hidden");
+  input.focus();
+}
+async function runSearch() {
+  const q = $("search-query").value.trim();
+  const box = $("search-results");
+  if (!q) {
+    box.innerHTML = '<div class="empty-note">Type to search every message in this project.</div>';
+    return;
+  }
+  const params = new URLSearchParams({ q });
+  const channelId = $("search-channel").value;
+  const author = $("search-author").value.trim();
+  if (channelId) params.set("channel_id", channelId);
+  if (author) params.set("author", author);
+  try {
+    const { results } = await api(`/api/projects/${state.projectId}/search?${params}`);
+    if ($("search-query").value.trim() !== q) return; // stale response
+    box.innerHTML = "";
+    if (!results || results.length === 0) {
+      box.innerHTML = '<div class="empty-note">No messages match.</div>';
+      return;
+    }
+    for (const hit of results) {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "search-result";
+      const snippet = String(hit.body || "").replace(/\s+/g, " ").slice(0, 300);
+      item.innerHTML = `
+        ${avatarHtml(hit.author_name, hit.author_type, false)}
+        <div class="search-result-main">
+          <div class="meta"><span class="author" style="color:${profileFor(hit.author_name, hit.author_type).text}">${escapeHtml(hit.author_name)}</span>
+          <span class="time">#${escapeHtml(hit.channel_name)} · ${formatTime(hit.created_at)}${hit.pinned ? " · 📌" : ""}</span></div>
+          <div class="search-snippet">${highlightText(snippet, q)}</div>
+        </div>`;
+      item.onclick = async () => {
+        closeSearch();
+        if (hit.channel_id !== state.channelId) await openChannel(hit.channel_id);
+        jumpToMessage(hit.id);
+      };
+      box.appendChild(item);
+    }
+  } catch (error) {
+    box.innerHTML = `<div class="empty-note">${escapeHtml(error.message)}</div>`;
+  }
+}
+$("open-search").onclick = openSearch;
+$("search-close").onclick = closeSearch;
+for (const id of ["search-query", "search-author"]) {
+  $(id).addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 250);
+  });
+}
+$("search-channel").addEventListener("change", runSearch);
+document.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    openSearch();
+  } else if (event.key === "Escape") {
+    if (!$("search-dialog").classList.contains("hidden")) closeSearch();
+    $("pinned-dialog").classList.add("hidden");
+    hideSelectionToolbar();
+  }
+});
+
+// --- selected-text Ask / Quote / Copy
+const selectionState = { text: "", author: "" };
+function apiAssistantName() {
+  const apiAgents = state.agents.filter((a) => a.member && a.kind === "api");
+  return (apiAgents.find((a) => a.name.toLowerCase() === "nova") || apiAgents[0])?.name || null;
+}
+function hideSelectionToolbar() {
+  $("selection-toolbar").classList.add("hidden");
+  selectionState.text = "";
+}
+function showSelectionToolbar() {
+  const selection = window.getSelection();
+  const text = selection ? selection.toString().trim() : "";
+  if (!selection || selection.isCollapsed || text.length < 2) return hideSelectionToolbar();
+  const anchor = selection.anchorNode?.parentElement?.closest?.(".message[data-message-id]");
+  const focus = selection.focusNode?.parentElement?.closest?.(".message[data-message-id]");
+  const node = anchor || focus;
+  if (!node || !messagesBox.contains(node)) return hideSelectionToolbar();
+  const message = state.messagesById[node.dataset.messageId];
+  if (!message || message.deleted) return hideSelectionToolbar();
+  selectionState.text = text.slice(0, 2000);
+  selectionState.author = message.author_name;
+  const askName = apiAssistantName();
+  const askButton = $("selection-ask");
+  askButton.textContent = askName ? `Ask @${askName}` : "";
+  askButton.classList.toggle("hidden", !askName);
+  const rect = selection.getRangeAt(0).getBoundingClientRect();
+  const toolbar = $("selection-toolbar");
+  toolbar.classList.remove("hidden");
+  const width = toolbar.offsetWidth || 220;
+  const left = Math.min(
+    Math.max(8, rect.left + rect.width / 2 - width / 2),
+    window.innerWidth - width - 8);
+  const top = rect.top > 56 ? rect.top - 48 : rect.bottom + 8;
+  toolbar.style.left = `${left}px`;
+  toolbar.style.top = `${top}px`;
+}
+let selectionTimer = null;
+document.addEventListener("selectionchange", () => {
+  clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(showSelectionToolbar, 180);
+});
+messagesBox.addEventListener("scroll", hideSelectionToolbar, { passive: true });
+document.addEventListener("mousedown", (event) => {
+  if (!event.target.closest("#selection-toolbar")) hideSelectionToolbar();
+});
+function insertIntoComposer(text) {
+  const existing = input.value;
+  input.value = existing.trim() ? `${existing.replace(/\s+$/, "")}\n\n${text}` : text;
+  hideSelectionToolbar();
+  window.getSelection()?.removeAllRanges();
+  autoResizeComposer();
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+$("selection-ask").onclick = () => {
+  const askName = apiAssistantName();
+  if (!askName || !selectionState.text) return;
+  insertIntoComposer(quoteSelectionText(selectionState.author, selectionState.text, askName));
+  showToast(`Type your question, then send — @${askName} gets the quote`);
+};
+$("selection-quote").onclick = () => {
+  if (!selectionState.text) return;
+  insertIntoComposer(quoteSelectionText(selectionState.author, selectionState.text, null));
+};
+$("selection-copy").onclick = async () => {
+  const text = selectionState.text;
+  hideSelectionToolbar();
+  try { await navigator.clipboard.writeText(text); } catch (_) { /* clipboard unavailable */ }
+  showToast("Selection copied");
+};
+
 // ---------------------------------------------------------------------- start
 
 (async () => {
@@ -2129,9 +2403,16 @@ $("toggle-panel").onclick = () => {
       polling = false;
     }
   }
-  // 1.5s while someone is thinking/typing so bubbles appear and
-  // disappear promptly; back to the cheap 4s cadence when idle.
+  // 500ms presence-only while a reply streams in, 1.5s while
+  // someone is thinking/typing, cheap 4s cadence when idle.
   (async function pollLoop() {
+    const streaming = !document.hidden
+      && state.presence.some((row) => row.partial && row.partial.trim());
+    if (streaming) {
+      try { await Promise.all([loadPresence(), loadMessages()]); } catch (_) {}
+      setTimeout(pollLoop, 500);
+      return;
+    }
     await poll();
     const active = !document.hidden && state.presence.length > 0;
     setTimeout(pollLoop, active ? 1500 : 4000);

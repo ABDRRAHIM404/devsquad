@@ -1,0 +1,56 @@
+// Node tests for pure UI helpers in static/app.js (search highlight,
+// selected-text quote). The functions are extracted from app.js so
+// the shipped code itself is what gets tested.
+// Run: node --test tests/ui-logic.test.mjs
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const source = readFileSync(new URL("../static/app.js", import.meta.url), "utf8");
+function extract(name) {
+  const start = source.indexOf(`function ${name}(`);
+  assert.ok(start >= 0, `${name} exists in app.js`);
+  let depth = 0;
+  for (let i = source.indexOf("{", start); i < source.length; i++) {
+    if (source[i] === "{") depth++;
+    if (source[i] === "}" && --depth === 0) return source.slice(start, i + 1);
+  }
+  throw new Error(`unterminated ${name}`);
+}
+const factory = new Function(
+  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n` +
+  "return { highlightText, quoteSelectionText };");
+const { highlightText, quoteSelectionText } = factory();
+
+test("highlight wraps matches and escapes HTML", () => {
+  assert.equal(
+    highlightText("Alsa <b>2017</b> stops, ALSA again", "alsa"),
+    "<mark>Alsa</mark> &lt;b&gt;2017&lt;/b&gt; stops, <mark>ALSA</mark> again");
+  assert.equal(highlightText("<script>x</script>", "script"),
+    "&lt;<mark>script</mark>&gt;x&lt;/<mark>script</mark>&gt;");
+  assert.equal(highlightText("plain", ""), "plain");
+  assert.equal(highlightText("a+b aab", "a+b"), "<mark>a+b</mark> aab");
+});
+
+test("quote selection format with attribution and ask mention", () => {
+  assert.equal(
+    quoteSelectionText("Instinct", "41 lines confirmed\nL95 is 4 MAD", "Nova"),
+    "@Nova\n> 41 lines confirmed\n> L95 is 4 MAD\n> — **Instinct**\n\n");
+  assert.equal(
+    quoteSelectionText("Astro", "  one line  ", null),
+    "> one line\n> — **Astro**\n\n");
+});
+
+test("search/pins/selection/streaming assets are wired", () => {
+  for (const needle of [
+    "open-search", "search-dialog", "pinned-bar", "pinned-dialog",
+    "selection-toolbar", "selection-ask", "stream-cursor",
+    "highlightText", "quoteSelectionText", "togglePin",
+    "row.partial", "ctrlKey",
+  ]) {
+    assert.ok(source.includes(needle) ||
+      readFileSync(new URL("../static/index.html", import.meta.url), "utf8").includes(needle) ||
+      readFileSync(new URL("../static/style.css", import.meta.url), "utf8").includes(needle),
+      needle);
+  }
+});

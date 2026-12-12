@@ -29,6 +29,7 @@ use crate::proxy::ProxyConfig;
 use crate::server::SharedDb;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -407,6 +408,155 @@ pub fn chat_completion(
     Ok(truncate(&content, 8000))
 }
 
+
+// ------------------------------------------------------------- streaming
+// v0.6.1: replies stream token-by-token (OpenAI SSE) into the
+// presence partial, so the admin UI bubble fills live instead of
+// dropping all at once. Tool-call deltas are accumulated too, so
+// tool rounds stream as well; content before a tool call is
+// cleared from the partial. Provider rejection of `stream` falls
+// back to a plain request for that round.
+
+struct StreamOutcome {
+    content: String,
+    tool_calls: Vec<Value>,
+}
+
+/// One streaming chat-completions request. `on_partial` receives
+/// the accumulated visible text as it grows.
+fn chat_request_stream(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    messages: &[Value],
+    tools: Option<&Value>,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+    on_partial: &mut dyn FnMut(&str),
+) -> Result<StreamOutcome, ApiError> {
+    let agent = http_agent(proxy, timeout)?;
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 1024,
+        "stream": true,
+    });
+    if let Some(tools) = tools {
+        payload["tools"] = tools.clone();
+        payload["tool_choice"] = json!("auto");
+    }
+    let response = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", key.trim()))
+        .set("Accept", "text/event-stream")
+        .send_json(payload)
+        .map_err(|e| map_ureq_error(e, proxy.enabled))?;
+    let content_type = response
+        .header("Content-Type")
+        .unwrap_or("")
+        .to_lowercase();
+    if content_type.contains("application/json") {
+        // Provider ignored stream=true and answered plain JSON.
+        let value: Value = response.into_json().map_err(|_| ApiError::BadResponse)?;
+        let message = &value["choices"][0]["message"];
+        let content = reply_text(&value);
+        if !content.is_empty() {
+            on_partial(&content);
+        }
+        return Ok(StreamOutcome {
+            content,
+            tool_calls: message["tool_calls"].as_array().cloned().unwrap_or_default(),
+        });
+    }
+    let reader = BufReader::new(response.into_reader());
+    let mut content = String::new();
+    // index -> (id, name, arguments)
+    let mut calls: Vec<(String, String, String)> = Vec::new();
+    let mut saw_tool_call = false;
+    for line in reader.lines() {
+        let line = line.map_err(|_| {
+            if content.trim().is_empty() {
+                ApiError::Network
+            } else {
+                ApiError::BadResponse
+            }
+        })?;
+        let Some(data) = line.strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
+        let delta = &value["choices"][0]["delta"];
+        if let Some(text) = delta["content"].as_str() {
+            if !text.is_empty() {
+                content.push_str(text);
+                if !saw_tool_call {
+                    on_partial(&content);
+                }
+            }
+        }
+        if let Some(fragments) = delta["tool_calls"].as_array() {
+            for fragment in fragments {
+                if !saw_tool_call {
+                    saw_tool_call = true;
+                    // Pre-tool chatter is not the answer; clear it.
+                    if !content.is_empty() {
+                        on_partial("");
+                    }
+                }
+                let index = fragment["index"].as_u64().unwrap_or(0) as usize;
+                while calls.len() <= index {
+                    calls.push((String::new(), String::new(), String::new()));
+                }
+                let call = &mut calls[index];
+                if let Some(id) = fragment["id"].as_str() {
+                    if !id.is_empty() { call.0 = id.to_string(); }
+                }
+                if let Some(name) = fragment["function"]["name"].as_str() {
+                    call.1.push_str(name);
+                }
+                if let Some(args) = fragment["function"]["arguments"].as_str() {
+                    call.2.push_str(args);
+                }
+            }
+        }
+    }
+    let tool_calls = calls
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, name, _))| !name.is_empty())
+        .map(|(index, (id, name, arguments))| json!({
+            "id": if id.is_empty() { format!("call_{index}") } else { id },
+            "type": "function",
+            "function": { "name": name, "arguments": arguments },
+        }))
+        .collect();
+    Ok(StreamOutcome { content: content.trim().to_string(), tool_calls })
+}
+
+/// Streaming variant of chat_completion (no-tools fallback path).
+fn chat_completion_streaming(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    messages: &[Value],
+    proxy: &ProxyConfig,
+    on_partial: &mut dyn FnMut(&str),
+) -> Result<String, ApiError> {
+    match chat_request_stream(base_url, model, key, messages, None, proxy, CALL_TIMEOUT, on_partial) {
+        Ok(outcome) if !outcome.content.is_empty() => Ok(truncate(&outcome.content, 8000)),
+        Ok(_) => Err(ApiError::BadResponse),
+        Err(error @ (ApiError::Http(400) | ApiError::Http(422))) => {
+            eprintln!("assistant: provider rejected streaming, falling back ({error:?})");
+            chat_completion(base_url, model, key, messages, proxy)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 // ---------------------------------------------------------------- tools
 // Read-only function calling (v0.5.7): the API agent can list/read
 // channels it is a member of, search messages, and list tasks.
@@ -619,8 +769,10 @@ fn execute_tool(
 }
 
 /// Chat with read-only tools: up to MAX_TOOL_ROUNDS tool rounds,
-/// then one forced final answer. First-call 400/422 (provider or
-/// model rejects tools) becomes ToolsRejected for the fallback.
+/// then one forced final answer. Every round streams (partial text
+/// via `on_partial`); a provider rejecting `stream` (400/422)
+/// retries that round non-streamed, and if tools are then also
+/// rejected on round 0 it becomes ToolsRejected for the fallback.
 fn chat_with_tools(
     db: &SharedDb,
     agent: &ApiAgent,
@@ -628,6 +780,7 @@ fn chat_with_tools(
     reply_channel_id: i64,
     messages: &[Value],
     proxy: &ProxyConfig,
+    on_partial: &mut dyn FnMut(&str),
 ) -> Result<String, ApiError> {
     let started = Instant::now();
     let tools = tool_definitions();
@@ -638,40 +791,57 @@ fn chat_with_tools(
             return Err(ApiError::Timeout);
         }
         let with_tools = round < MAX_TOOL_ROUNDS;
-        let value = chat_request(
-            &agent.base_url,
-            &agent.model,
-            &agent.key,
-            &conversation,
-            if with_tools { Some(&tools) } else { None },
-            proxy,
-            remaining.min(CALL_TIMEOUT),
-        )
-        .map_err(|error| {
-            if round == 0 && matches!(error, ApiError::Http(400) | ApiError::Http(422)) {
-                eprintln!("assistant: provider rejected tools, falling back to plain chat");
-                ApiError::ToolsRejected
-            } else {
-                error
+        let tools_arg = if with_tools { Some(&tools) } else { None };
+        let timeout = remaining.min(CALL_TIMEOUT);
+        let outcome = match chat_request_stream(
+            &agent.base_url, &agent.model, &agent.key,
+            &conversation, tools_arg, proxy, timeout, on_partial,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error @ (ApiError::Http(400) | ApiError::Http(422))) => {
+                // Maybe `stream` was rejected, maybe `tools` were.
+                // One non-streamed retry tells them apart.
+                eprintln!("assistant: stream request rejected ({error:?}), retrying plain");
+                on_partial("");
+                let value = chat_request(
+                    &agent.base_url, &agent.model, &agent.key,
+                    &conversation, tools_arg, proxy, timeout,
+                )
+                .map_err(|error| {
+                    if round == 0 && with_tools
+                        && matches!(error, ApiError::Http(400) | ApiError::Http(422)) {
+                        eprintln!("assistant: provider rejected tools, falling back to plain chat");
+                        ApiError::ToolsRejected
+                    } else {
+                        error
+                    }
+                })?;
+                let message = value["choices"][0]["message"].clone();
+                let content = reply_text(&value);
+                if !content.is_empty() {
+                    on_partial(&content);
+                }
+                StreamOutcome {
+                    content,
+                    tool_calls: message["tool_calls"].as_array().cloned().unwrap_or_default(),
+                }
             }
-        })?;
-        let message = value["choices"][0]["message"].clone();
-        let tool_calls = message["tool_calls"].as_array().cloned().unwrap_or_default();
-        if tool_calls.is_empty() || !with_tools {
-            let content = reply_text(&value);
-            if content.is_empty() {
+            Err(error) => return Err(error),
+        };
+        if outcome.tool_calls.is_empty() || !with_tools {
+            if outcome.content.is_empty() {
                 return Err(ApiError::BadResponse);
             }
-            return Ok(truncate(&content, 8000));
+            return Ok(truncate(&outcome.content, 8000));
         }
         // Echo the assistant turn (with tool_calls) then one tool
         // result per call, as the OpenAI protocol expects.
         conversation.push(json!({
             "role": "assistant",
-            "content": message["content"].clone(),
-            "tool_calls": tool_calls,
+            "content": if outcome.content.is_empty() { Value::Null } else { json!(outcome.content) },
+            "tool_calls": outcome.tool_calls,
         }));
-        for call in &tool_calls {
+        for call in &outcome.tool_calls {
             let call_id = call["id"].as_str().unwrap_or("call").to_string();
             let function_name = call["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = call["function"]["arguments"].clone();
@@ -931,9 +1101,27 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
         (messages, project_id, proxy)
     };
     let (messages, project_id, proxy) = prepared;
+    // Streaming partial -> presence row, throttled so token bursts
+    // do not hammer SQLite (the UI polls it ~2-3x/second).
+    let mut last_partial_write = Instant::now() - Duration::from_secs(1);
+    let mut last_partial_len = usize::MAX;
+    let mut on_partial = |text: &str| {
+        let now = Instant::now();
+        if text.len() == last_partial_len
+            || (now.duration_since(last_partial_write) < Duration::from_millis(250)
+                && !text.is_empty())
+        {
+            return;
+        }
+        last_partial_write = now;
+        last_partial_len = text.len();
+        if let Ok(conn) = db.lock() {
+            let _ = db::set_presence_partial(&conn, agent.id, channel_id, text);
+        }
+    };
     let outcome = match (messages, project_id) {
         (Ok(messages), Some(project_id)) => {
-            match chat_with_tools(db, agent, project_id, channel_id, &messages, &proxy) {
+            match chat_with_tools(db, agent, project_id, channel_id, &messages, &proxy, &mut on_partial) {
                 Err(ApiError::ToolsRejected) => {
                     // Provider/model does not accept tools: one retry
                     // with the old, bigger context pack, no tools.
@@ -942,8 +1130,9 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
                         .ok()
                         .and_then(|conn| build_messages(&conn, agent, channel_id).ok());
                     match fallback {
-                        Some(messages) => chat_completion(
+                        Some(messages) => chat_completion_streaming(
                             &agent.base_url, &agent.model, &agent.key, &messages, &proxy,
+                            &mut on_partial,
                         ),
                         None => Err(ApiError::BadResponse),
                     }
@@ -1405,8 +1594,13 @@ mod tests {
                     }
                 }
                 requests.push(request);
+                let content_type = if body.starts_with("data:") {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
                 let response = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n\
                      Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -1533,6 +1727,7 @@ mod tests {
     fn tools_rejected_falls_back_to_plain_chat() {
         let (base, rx) = mock_api_sequence(vec![
             (400, r#"{"error":"tools not supported"}"#.to_string()),
+            (400, r#"{"error":"tools not supported"}"#.to_string()),
             (200, r#"{"choices":[{"message":{"content":"Plain fallback answer."}}]}"#.to_string()),
         ]);
         let (shared, _project, general_id, _building) = seed_tool_project(&base);
@@ -1545,9 +1740,10 @@ mod tests {
         }).unwrap();
         wait_for_body(&shared, general_id, "Plain fallback answer.");
         let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("\"tools\""));
-        assert!(!requests[1].contains("\"tools\""), "fallback must not send tools");
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("\"stream\":true"), "first try streams");
+        assert!(requests[1].contains("\"tools\""), "plain retry still offers tools");
+        assert!(!requests[2].contains("\"tools\""), "fallback must not send tools");
     }
 
     #[test]
@@ -1571,5 +1767,68 @@ mod tests {
         assert_eq!(requests.len(), MAX_TOOL_ROUNDS + 1);
         assert!(!requests[MAX_TOOL_ROUNDS].contains("\"tools\""),
             "final round must force an answer without tools");
+    }
+
+    fn sse(chunks: &[Value]) -> String {
+        let mut out = String::new();
+        for chunk in chunks {
+            out.push_str(&format!("data: {chunk}\n\n"));
+        }
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    #[test]
+    fn streaming_partials_grow_and_final_text_wins() {
+        let body = sse(&[
+            json!({"choices":[{"delta":{"content":"Hello "}}]}),
+            json!({"choices":[{"delta":{"content":"streamed "}}]}),
+            json!({"choices":[{"delta":{"content":"world!"}}]}),
+        ]);
+        let (base, rx) = mock_api_sequence(vec![(200, body)]);
+        let mut partials: Vec<String> = Vec::new();
+        let outcome = chat_request_stream(
+            &base, "mock-model", "nvapi-x1234",
+            &[json!({"role": "user", "content": "hi"})],
+            None, &ProxyConfig::default(), Duration::from_secs(10),
+            &mut |text| partials.push(text.to_string()),
+        ).unwrap();
+        assert_eq!(outcome.content, "Hello streamed world!");
+        assert_eq!(partials, vec!["Hello ", "Hello streamed ", "Hello streamed world!"]);
+        let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(requests[0].contains("\"stream\":true"));
+    }
+
+    #[test]
+    fn streaming_tool_call_fragments_then_streamed_answer() {
+        let tool_sse = sse(&[
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call9","type":"function",
+                 "function":{"name":"read_","arguments":"{\"chan"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"name":"channel","arguments":"nel\":\"building\"}"}}]}}]}),
+        ]);
+        let answer_sse = sse(&[
+            json!({"choices":[{"delta":{"content":"Astro said "}}]}),
+            json!({"choices":[{"delta":{"content":"2017 stops."}}]}),
+        ]);
+        let (base, rx) = mock_api_sequence(vec![(200, tool_sse), (200, answer_sse)]);
+        let (shared, _project, general_id, _building) = seed_tool_project(&base);
+        let sender = start(SharedDb::clone(&shared));
+        sender.send(Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: "@Nova what did Astro say in building?".to_string(),
+        }).unwrap();
+        wait_for_body(&shared, general_id, "Astro said 2017 stops.");
+        let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("call9"), "{}", requests[1]);
+        assert!(requests[1].contains("2017 stops"), "tool result fed back");
+        // Presence cleared after the streamed reply posts.
+        let conn = shared.lock().unwrap();
+        let presence = db::list_presence(&conn, None, Some(general_id)).unwrap();
+        assert_eq!(presence.as_array().unwrap().len(), 0);
     }
 }

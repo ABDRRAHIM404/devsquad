@@ -133,6 +133,7 @@ fn handle_request(db: &SharedDb, limiter: &LoginLimiter, mut request: Request) {
     let method = request.method().clone();
     let url = request.url().to_string();
     let path = url.split('?').next().unwrap_or("/").to_string();
+    let query = url.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
 
     let content_type = header_value(&request, "content-type").unwrap_or_default();
     let mut raw_body: Vec<u8> = Vec::new();
@@ -175,11 +176,12 @@ fn handle_request(db: &SharedDb, limiter: &LoginLimiter, mut request: Request) {
         _ => "OTHER",
     };
 
-    let result = route_with_uploads(
+    let result = route_with_uploads_query(
         db,
         limiter,
         method_str,
         &path,
+        &query,
         &form,
         &uploads,
         session_cookie.as_deref(),
@@ -639,6 +641,7 @@ fn project_page(
             &format!(
                 "<p><a href=\"/\">← All your projects</a></p>\n\
                  <h1>{}</h1>\n{}\
+                 <p><a href=\"/projects/{project_id}/search\">🔍 Search messages</a></p>\n\
                  <h2>Channels</h2>\n<ul>{channel_items}</ul>\n\
                  <h2>Tasks</h2>\n<ul>{task_items}</ul>\n{}",
                 escape(&name),
@@ -742,6 +745,99 @@ fn reactions_html(message: &Value, session: &Session, csrf: &str) -> String {
     html
 }
 
+fn query_params(query: &str) -> HashMap<String, String> {
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            Some((
+                percent_decode(&key.replace('+', " ")),
+                percent_decode(&value.replace('+', " ")),
+            ))
+        })
+        .collect()
+}
+
+/// Escape text, wrapping case-insensitive query matches in <mark>.
+fn highlight(text: &str, query: &str) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return escape(text);
+    }
+    let lower_text = text.to_lowercase();
+    let lower_query = query.to_lowercase();
+    let mut out = String::new();
+    let mut rest = text;
+    let mut rest_lower = lower_text.as_str();
+    while let Some(at) = rest_lower.find(&lower_query) {
+        // Byte offsets in the lowercased copy can differ for some
+        // Unicode; only slice when boundaries line up, else bail.
+        if !rest.is_char_boundary(at) || !rest.is_char_boundary(at + query.len()) {
+            break;
+        }
+        out.push_str(&escape(&rest[..at]));
+        out.push_str(&format!("<mark>{}</mark>", escape(&rest[at..at + query.len()])));
+        rest = &rest[at + query.len()..];
+        rest_lower = &rest_lower[at + lower_query.len()..];
+    }
+    out.push_str(&escape(rest));
+    out
+}
+
+fn search_page(
+    conn: &Connection,
+    session: &Session,
+    project_id: i64,
+    query: &str,
+) -> PortalResponse {
+    let params = query_params(query);
+    let q = params.get("q").map(|v| v.trim().to_string()).unwrap_or_default();
+    let author = params.get("author").map(|v| v.trim().to_string()).unwrap_or_default();
+    let channel_id = params.get("channel_id").and_then(|v| v.parse::<i64>().ok());
+    let channels = db::list_channels(conn, project_id).unwrap_or_else(|_| Value::Array(vec![]));
+    let mut options = String::from("<option value=\"\">All channels</option>");
+    if let Some(list) = channels.as_array() {
+        for channel in list {
+            let id = channel.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let selected = if Some(id) == channel_id { " selected" } else { "" };
+            options.push_str(&format!(
+                "<option value=\"{id}\"{selected}>#{}</option>",
+                escape(str_field(channel, "name"))
+            ));
+        }
+    }
+    let mut results_html = String::new();
+    if !q.is_empty() {
+        let results = db::search_messages_filtered(
+            conn, project_id, &q, channel_id,
+            if author.is_empty() { None } else { Some(author.as_str()) }, 50,
+        ).unwrap_or_else(|_| Value::Array(vec![]));
+        if let Some(list) = results.as_array() {
+            for hit in list {
+                let message_id = hit.get("id").and_then(Value::as_i64).unwrap_or(0);
+                let hit_channel = hit.get("channel_id").and_then(Value::as_i64).unwrap_or(0);
+                let snippet: String = str_field(hit, "body").chars().take(300).collect();
+                results_html.push_str(&format!(
+                    "<div class=\"msg\"><div class=\"meta\">{}<strong>{}</strong> in                      <a href=\"/channels/{hit_channel}#message-{message_id}\">#{}</a> — {}</div>                     <div class=\"body\">{}</div></div>",
+                    avatar_img(str_field(hit, "author_name"), 24),
+                    escape(str_field(hit, "author_name")),
+                    escape(str_field(hit, "channel_name")),
+                    escape(&format_ts(hit.get("created_at").and_then(Value::as_i64).unwrap_or(0))),
+                    highlight(&snippet, &q),
+                ));
+            }
+            if list.is_empty() {
+                results_html = "<p>No messages match.</p>".to_string();
+            }
+        }
+    }
+    html_response(200, page("Search", &format!(
+        "<p><a href=\"/projects/{project_id}\">← Project</a></p>\n         <h1>🔍 Search messages</h1>\n         <form method=\"get\" action=\"/projects/{project_id}/search\">         <p><label>Search<br><input type=\"search\" name=\"q\" value=\"{}\"          placeholder=\"Words to find\"></label></p>         <p><label>Channel<br><select name=\"channel_id\">{options}</select></label>          <label>Author<br><input type=\"text\" name=\"author\" value=\"{}\"          placeholder=\"Any author\"></label></p>         <p><button type=\"submit\">Search</button></p></form>\n{results_html}\n{}",
+        escape(&q), escape(&author), logout_form(&form_csrf(session))
+    )))
+}
+
 fn channel_page(
     conn: &Connection,
     session: &Session,
@@ -754,6 +850,23 @@ fn channel_page(
     let messages =
         db::list_messages(conn, channel_id, 0, 100).unwrap_or_else(|_| Value::Array(vec![]));
     let csrf = escape(&form_csrf(session));
+    let pinned = db::list_pinned(conn, channel_id).unwrap_or_else(|_| Value::Array(vec![]));
+    let mut pinned_html = String::new();
+    if let Some(list) = pinned.as_array() {
+        if !list.is_empty() {
+            pinned_html.push_str(&format!(
+                "<div class=\"note\"><h2>📌 Pinned ({})</h2><ul>", list.len()));
+            for message in list {
+                let mid = message.get("id").and_then(Value::as_i64).unwrap_or(0);
+                let snippet: String = str_field(message, "body")
+                    .replace('\n', " ").chars().take(140).collect();
+                pinned_html.push_str(&format!(
+                    "<li><a href=\"#message-{mid}\"><strong>{}</strong>: {}</a></li>",
+                    escape(str_field(message, "author_name")), escape(&snippet)));
+            }
+            pinned_html.push_str("</ul></div>\n");
+        }
+    }
     let mut message_html = String::new();
     if let Some(list) = messages.as_array() {
         for message in list {
@@ -783,6 +896,19 @@ fn channel_page(
             };
             let attach_html = if deleted { String::new() } else { attachments_html(message) };
             let react_html = reactions_html(message, session, &csrf);
+            let is_pinned = message.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+            let pin_form = if deleted {
+                String::new()
+            } else {
+                format!(
+                    "<form class=\"reaction-form\" method=\"post\" action=\"/messages/{message_id}/pin\">\
+                     <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\">\
+                     <input type=\"hidden\" name=\"pinned\" value=\"{}\">\
+                     <button type=\"submit\">{}</button></form>",
+                    if is_pinned { "0" } else { "1" },
+                    if is_pinned { "📌 Unpin" } else { "📌 Pin" },
+                )
+            };
             let edited_html = if edited && !deleted {
                 " <span class=\"meta\">(edited)</span>"
             } else {
@@ -832,7 +958,7 @@ fn channel_page(
             };
             message_html.push_str(&format!(
                 "<div class=\"msg\" id=\"message-{message_id}\"><div class=\"meta\">{}<strong>{}</strong> ({}) — {}{}</div>\
-                 {quote_html}<div class=\"body\">{body_html}</div>{attach_html}{react_html}{reply_form}{edit_form}{delete_form}</div>",
+                 {quote_html}<div class=\"body\">{body_html}</div>{attach_html}{react_html}{pin_form}{reply_form}{edit_form}{delete_form}</div>",
                 avatar_img(author, 28),
                 escape(author),
                 escape(author_type),
@@ -883,7 +1009,7 @@ fn channel_page(
                 "<p><a href=\"/\">← All your projects</a> · \
                  <a href=\"/projects/{project_id}\">← Project</a></p>\n\
                  <h1>#{}</h1>\n{}\
-                 <h2>Messages</h2>\n{message_html}\n{presence_html}\
+                 {pinned_html}<h2>Messages</h2>\n{message_html}\n{presence_html}\
                  <form method=\"post\" action=\"/channels/{channel_id}/typing\">\n\
                  <input type=\"hidden\" name=\"csrf\" value=\"{}\">\n\
                  <input type=\"hidden\" name=\"typing\" value=\"{typing_value}\">\n\
@@ -1027,11 +1153,43 @@ pub fn route(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub fn route_with_uploads_query(
+    db: &SharedDb,
+    limiter: &LoginLimiter,
+    method: &str,
+    path: &str,
+    query: &str,
+    form: &HashMap<String, String>,
+    uploads: &[attachments::Upload],
+    session_cookie: Option<&str>,
+    client_ip: &str,
+    https: bool,
+) -> PortalResponse {
+    route_inner(db, limiter, method, path, query, form, uploads, session_cookie, client_ip, https)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn route_with_uploads(
     db: &SharedDb,
     limiter: &LoginLimiter,
     method: &str,
     path: &str,
+    form: &HashMap<String, String>,
+    uploads: &[attachments::Upload],
+    session_cookie: Option<&str>,
+    client_ip: &str,
+    https: bool,
+) -> PortalResponse {
+    route_inner(db, limiter, method, path, "", form, uploads, session_cookie, client_ip, https)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_inner(
+    db: &SharedDb,
+    limiter: &LoginLimiter,
+    method: &str,
+    path: &str,
+    query: &str,
     form: &HashMap<String, String>,
     uploads: &[attachments::Upload],
     session_cookie: Option<&str>,
@@ -1367,6 +1525,49 @@ pub fn route_with_uploads(
             match db::toggle_reaction(&conn, message_id, "agent", &session.agent_name, emoji) {
                 Ok(_) => redirect(&format!("/channels/{channel_id}")),
                 Err(e) => error_page(400, "Reaction problem", &e),
+            }
+        }
+
+        ("GET", ["projects", project_id, "search"]) => {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            let Some(project_id) = parse_id(project_id) else {
+                return not_found_page();
+            };
+            match db::agent_can_access_project(&conn, session.agent_id, project_id) {
+                Ok(true) => search_page(&conn, session, project_id, query),
+                _ => not_found_page(),
+            }
+        }
+
+        // Pin / unpin any message in a member channel.
+        ("POST", ["messages", message_id, "pin"]) => {
+            let Some(session) = &session else {
+                return redirect("/login");
+            };
+            if !csrf_valid(session, form) {
+                return error_page(403, "Forbidden", "Invalid or missing CSRF token.");
+            }
+            let Some(message_id) = parse_id(message_id) else {
+                return not_found_page();
+            };
+            let Ok(Some((channel_id, _type, _author, _deleted))) =
+                db::message_meta(&conn, message_id)
+            else {
+                return not_found_page();
+            };
+            let Ok(Some(project_id)) = db::project_of_channel(&conn, channel_id) else {
+                return not_found_page();
+            };
+            match db::agent_can_access_project(&conn, session.agent_id, project_id) {
+                Ok(true) => {}
+                _ => return not_found_page(),
+            }
+            let pinned = matches!(form.get("pinned").map(|s| s.as_str()), Some("1") | Some("true"));
+            match db::set_message_pinned(&conn, message_id, pinned, &session.agent_name) {
+                Ok(_) => redirect(&format!("/channels/{channel_id}")),
+                Err(e) => error_page(400, "Pin problem", &e),
             }
         }
 
@@ -2028,5 +2229,55 @@ mod tests {
         let messages = db::list_messages(&conn, f.general_id, 0, 50).unwrap();
         let mine = messages.as_array().unwrap().iter().find(|m| m["id"] == my_id).unwrap();
         assert_eq!(mine["deleted"], true);
+    }
+
+    #[test]
+    fn search_and_pins_member_only() {
+        let f = fixture();
+        let cookie = login_cookie(&f);
+        let form: HashMap<String, String> = HashMap::new();
+        // Member search finds + highlights, links to the message.
+        let found = route_with_uploads_query(
+            &f.db, &f.limiter, "GET",
+            &format!("/projects/{}/search", f.project_id),
+            "q=hello+squad", &form, &[], Some(&cookie), "203.0.113.7", true);
+        assert_eq!(found.status, 200);
+        assert!(found.body.contains("<mark>hello squad</mark>"), "{}", found.body);
+        assert!(found.body.contains(&format!("/channels/{}#message-", f.general_id)));
+        // Non-member project search: 404, no leak.
+        let denied = route_with_uploads_query(
+            &f.db, &f.limiter, "GET",
+            &format!("/projects/{}/search", f.other_project_id),
+            "q=secret", &form, &[], Some(&cookie), "203.0.113.7", true);
+        assert_eq!(denied.status, 404);
+        assert!(!denied.body.contains("secret stuff"));
+        // Pin via portal, pinned section shows, unpin removes.
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        let csrf = csrf_from(&channel.body);
+        let human_msg = {
+            let conn = f.db.lock().unwrap();
+            db::list_messages(&conn, f.general_id, 0, 50).unwrap()[0]["id"].as_i64().unwrap()
+        };
+        let pin = call(&f, "POST", &format!("/messages/{human_msg}/pin"),
+            &[("csrf", csrf.as_str()), ("pinned", "1")], Some(&cookie));
+        assert_eq!(pin.status, 303);
+        let channel = call(&f, "GET", &format!("/channels/{}", f.general_id), &[], Some(&cookie));
+        assert!(channel.body.contains("📌 Pinned (1)"), "{}", channel.body);
+        // No CSRF -> forbidden; non-member message -> 404.
+        let no_csrf = call(&f, "POST", &format!("/messages/{human_msg}/pin"),
+            &[("pinned", "0")], Some(&cookie));
+        assert_eq!(no_csrf.status, 403);
+        let secret_msg = {
+            let conn = f.db.lock().unwrap();
+            db::list_messages(&conn, f.other_general_id, 0, 50).unwrap()[0]["id"].as_i64().unwrap()
+        };
+        let denied = call(&f, "POST", &format!("/messages/{secret_msg}/pin"),
+            &[("csrf", csrf.as_str()), ("pinned", "1")], Some(&cookie));
+        assert_eq!(denied.status, 404);
+        let unpin = call(&f, "POST", &format!("/messages/{human_msg}/pin"),
+            &[("csrf", csrf.as_str()), ("pinned", "0")], Some(&cookie));
+        assert_eq!(unpin.status, 303);
+        let conn = f.db.lock().unwrap();
+        assert_eq!(db::list_pinned(&conn, f.general_id).unwrap().as_array().unwrap().len(), 0);
     }
 }

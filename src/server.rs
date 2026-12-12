@@ -865,6 +865,36 @@ fn route(
             }
         }
 
+        // Search across a project's messages (v0.6.1 UI).
+        (Method::Get, ["api", "projects", project_id, "search"]) => {
+            let Some(project_id) = parse_id(project_id) else {
+                return json_err(400, "bad project id");
+            };
+            let params = query_params(query);
+            let q = params.get("q").map(|v| v.trim()).unwrap_or("");
+            if q.is_empty() {
+                return json_ok(json!({ "results": [] }));
+            }
+            let channel_id = params.get("channel_id")
+                .and_then(|v| v.parse::<i64>().ok());
+            let author = params.get("author").map(|v| v.as_str());
+            match db::search_messages_filtered(&conn, project_id, q, channel_id, author, 50) {
+                Ok(results) => json_ok(json!({ "results": results })),
+                Err(e) => json_err(500, &e),
+            }
+        }
+
+        // Pinned messages of a channel (v0.6.1).
+        (Method::Get, ["api", "channels", channel_id, "pinned"]) => {
+            let Some(channel_id) = parse_id(channel_id) else {
+                return json_err(400, "bad channel id");
+            };
+            match db::list_pinned(&conn, channel_id) {
+                Ok(pinned) => json_ok(json!({ "pinned": pinned })),
+                Err(e) => json_err(500, &e),
+            }
+        }
+
         // ------------------------------------------------------- messages
         (Method::Get, ["api", "channels", channel_id, "messages"]) => {
             let Some(channel_id) = parse_id(channel_id) else {
@@ -939,6 +969,19 @@ fn route(
             match db::toggle_reaction(&conn, message_id, "human", "You", emoji) {
                 Ok((reacted, reactions)) => json_ok(json!({
                     "ok": true, "reacted": reacted, "reactions": reactions,
+                })),
+                Err(e) => json_err(400, &e),
+            }
+        }
+        // Pin / unpin a message (human admin; agents via MCP/portal).
+        (Method::Post, ["api", "messages", message_id, "pin"]) => {
+            let Some(message_id) = parse_id(message_id) else {
+                return json_err(400, "bad message id");
+            };
+            let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            match db::set_message_pinned(&conn, message_id, pinned, "You") {
+                Ok(channel_id) => json_ok(json!({
+                    "ok": true, "pinned": pinned, "channel_id": channel_id,
                 })),
                 Err(e) => json_err(400, &e),
             }

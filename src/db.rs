@@ -190,6 +190,9 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     // Migration (v0.5.7): presence label ("reading #building",
     // "searching…") for API-agent tool activity.
     ensure_column(conn, "agent_presence", "label", "TEXT NOT NULL DEFAULT ''")?;
+    // Migration (v0.6.1): streaming partial reply text shown live in
+    // the presence bubble while an API agent writes its answer.
+    ensure_column(conn, "agent_presence", "partial", "TEXT NOT NULL DEFAULT ''")?;
     // Migration (v0.5.4): message replies, edits, soft deletes.
     for (column, definition) in [
         ("reply_to_id", "INTEGER"),
@@ -198,6 +201,9 @@ pub fn init(conn: &Connection) -> DbResult<()> {
         // v0.6.0: bumped on edit/delete/reaction so polling syncs
         // reaction changes inside the rendered window too.
         ("updated_at", "INTEGER"),
+        // v0.6.1: pinned messages.
+        ("pinned_at", "INTEGER"),
+        ("pinned_by", "TEXT NOT NULL DEFAULT ''"),
     ] {
         ensure_column(conn, "messages", column, definition)?;
     }
@@ -672,7 +678,10 @@ pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
                     (SELECT m.author_name FROM messages m
                      WHERE m.channel_id = c.id ORDER BY m.id DESC LIMIT 1),
                     (SELECT m.author_type FROM messages m
-                     WHERE m.channel_id = c.id ORDER BY m.id DESC LIMIT 1)
+                     WHERE m.channel_id = c.id ORDER BY m.id DESC LIMIT 1),
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.channel_id = c.id AND m.pinned_at IS NOT NULL
+                       AND m.deleted_at IS NULL)
              FROM channels c
              WHERE c.project_id = ?1
              ORDER BY CASE WHEN c.name = 'rules' THEN 0 ELSE 1 END, c.id",
@@ -689,6 +698,7 @@ pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
                 "latest_message_id": row.get::<_, i64>(5)?,
                 "latest_author_name": row.get::<_, Option<String>>(6)?,
                 "latest_author_type": row.get::<_, Option<String>>(7)?,
+                "pinned_count": row.get::<_, i64>(8)?,
             }))
         })
         .map_err(err)?;
@@ -917,7 +927,7 @@ pub fn toggle_reaction(
         true
     };
     conn.execute(
-        "UPDATE messages SET updated_at = ?1 WHERE id = ?2",
+        "UPDATE messages SET updated_at = MAX(?1, created_at + 1) WHERE id = ?2",
         params![now(), message_id],
     ).map_err(err)?;
     let reactions = reactions_for_messages(conn, &[message_id])?
@@ -1070,7 +1080,7 @@ pub fn delete_message(
         return Err("you can only delete your own messages".into());
     }
     conn.execute(
-        "UPDATE messages SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+        "UPDATE messages SET deleted_at = ?1, updated_at = ?1, pinned_at = NULL, pinned_by = '' WHERE id = ?2",
         params![now(), message_id],
     )
     .map_err(err)?;
@@ -1088,7 +1098,8 @@ fn select_messages(
     let sql = format!(
         "SELECT m.id, m.channel_id, m.author_type, m.author_name, m.body,
                 m.created_at, m.reply_to_id, m.edited_at, m.deleted_at,
-                p.author_name, p.author_type, p.body, p.deleted_at
+                p.author_name, p.author_type, p.body, p.deleted_at,
+                m.pinned_at, m.pinned_by
          FROM messages m
          LEFT JOIN messages p ON p.id = m.reply_to_id
          WHERE m.channel_id = ?1 {suffix}"
@@ -1129,6 +1140,9 @@ fn select_messages(
                 "reply": reply,
                 "edited_at": row.get::<_, Option<i64>>(7)?,
                 "deleted": deleted,
+                "pinned": !deleted && row.get::<_, Option<i64>>(13)?.is_some(),
+                "pinned_at": if deleted { None } else { row.get::<_, Option<i64>>(13)? },
+                "pinned_by": if deleted { String::new() } else { row.get::<_, String>(14)? },
             }))
         })
         .map_err(err)?;
@@ -1284,7 +1298,21 @@ pub fn search_messages(
     channel_id: Option<i64>,
     limit: i64,
 ) -> DbResult<Value> {
-    let limit = limit.clamp(1, 20);
+    search_messages_filtered(conn, project_id, query, channel_id, None, limit)
+}
+
+/// Search with optional author filter (admin/portal search UI,
+/// v0.6.1). Author matches author_name case-insensitively.
+pub fn search_messages_filtered(
+    conn: &Connection,
+    project_id: i64,
+    query: &str,
+    channel_id: Option<i64>,
+    author: Option<&str>,
+    limit: i64,
+) -> DbResult<Value> {
+    let limit = limit.clamp(1, 50);
+    let author = author.map(|a| a.trim()).filter(|a| !a.is_empty());
     let escaped = query
         .replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -1292,10 +1320,12 @@ pub fn search_messages(
     let pattern = format!("%{escaped}%");
     let mut stmt = conn
         .prepare(
-            "SELECT m.id, m.channel_id, c.name, m.author_name, m.body, m.created_at
+            "SELECT m.id, m.channel_id, c.name, m.author_name, m.body, m.created_at,
+                    m.author_type, m.pinned_at IS NOT NULL
              FROM messages m JOIN channels c ON c.id = m.channel_id
              WHERE c.project_id = ?1 AND m.deleted_at IS NULL
                AND (?2 IS NULL OR m.channel_id = ?2)
+               AND (?5 IS NULL OR m.author_name = ?5 COLLATE NOCASE)
                AND (m.body LIKE ?3 ESCAPE '\\' COLLATE NOCASE
                     OR EXISTS (SELECT 1 FROM message_attachments a
                                WHERE a.message_id = m.id
@@ -1304,14 +1334,16 @@ pub fn search_messages(
         )
         .map_err(err)?;
     let rows = stmt
-        .query_map(params![project_id, channel_id, pattern, limit], |row| {
+        .query_map(params![project_id, channel_id, pattern, limit, author], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "channel_id": row.get::<_, i64>(1)?,
                 "channel_name": row.get::<_, String>(2)?,
                 "author_name": row.get::<_, String>(3)?,
+                "author_type": row.get::<_, String>(6)?,
                 "body": row.get::<_, String>(4)?,
                 "created_at": row.get::<_, i64>(5)?,
+                "pinned": row.get::<_, i64>(7)? != 0,
             }))
         })
         .map_err(err)?;
@@ -1328,6 +1360,52 @@ pub fn search_messages(
             .unwrap_or_else(|| Value::Array(vec![]));
     }
     Ok(Value::Array(out))
+}
+
+/// Pin or unpin a message (v0.6.1). Any member may pin any
+/// non-deleted message in their channel (human admin, MCP agents,
+/// portal agents — membership is checked by callers). Returns the
+/// channel id. Bumps updated_at so polling syncs the change.
+pub fn set_message_pinned(
+    conn: &Connection,
+    message_id: i64,
+    pinned: bool,
+    pinned_by: &str,
+) -> DbResult<i64> {
+    let Some((channel_id, _type, _author, deleted)) = message_meta(conn, message_id)? else {
+        return Err(format!("message {message_id} not found"));
+    };
+    if deleted {
+        return Err("cannot pin a deleted message".into());
+    }
+    if pinned {
+        conn.execute(
+            "UPDATE messages SET pinned_at = ?1, pinned_by = ?2,
+                    updated_at = MAX(?1, created_at + 1)
+             WHERE id = ?3",
+            params![now(), pinned_by, message_id],
+        )
+    } else {
+        conn.execute(
+            "UPDATE messages SET pinned_at = NULL, pinned_by = '',
+                    updated_at = MAX(?1, created_at + 1)
+             WHERE id = ?2",
+            params![now(), message_id],
+        )
+    }
+    .map_err(err)?;
+    Ok(channel_id)
+}
+
+/// Pinned messages of a channel, most recently pinned first.
+pub fn list_pinned(conn: &Connection, channel_id: i64) -> DbResult<Value> {
+    let messages = select_messages(
+        conn,
+        "AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL
+         ORDER BY m.pinned_at DESC, m.id DESC LIMIT 50",
+        &[&channel_id],
+    )?;
+    Ok(Value::Array(messages))
 }
 
 // --------------------------------------------------------------- presence
@@ -1379,6 +1457,7 @@ pub fn set_presence_label(
             channel_id = excluded.channel_id,
             kind = excluded.kind,
             label = excluded.label,
+            partial = '', 
             started_at = CASE
                 WHEN agent_presence.channel_id = excluded.channel_id
                  AND agent_presence.kind = excluded.kind
@@ -1406,6 +1485,36 @@ pub fn set_thinking_label(
     label: &str,
 ) -> DbResult<i64> {
     set_presence_label(conn, agent_id, channel_id, "thinking", THINKING_TTL_SECONDS, label)
+}
+
+/// Update the streaming partial reply text (v0.6.1). Creates the
+/// thinking presence row if needed, refreshes expiry, keeps
+/// started_at. Capped so a runaway stream cannot bloat polling.
+pub fn set_presence_partial(
+    conn: &Connection,
+    agent_id: i64,
+    channel_id: i64,
+    partial: &str,
+) -> DbResult<()> {
+    let capped: String = partial.chars().take(8000).collect();
+    let started = now();
+    conn.execute(
+        "INSERT INTO agent_presence (agent_id, channel_id, kind, started_at, expires_at, label, partial)
+         VALUES (?1, ?2, 'thinking', ?3, ?4, 'writing…', ?5)
+         ON CONFLICT(agent_id) DO UPDATE SET
+            channel_id = excluded.channel_id,
+            kind = 'thinking',
+            label = 'writing…',
+            partial = excluded.partial,
+            started_at = CASE
+                WHEN agent_presence.channel_id = excluded.channel_id
+                 AND agent_presence.expires_at > ?3
+                THEN agent_presence.started_at ELSE excluded.started_at END,
+            expires_at = excluded.expires_at",
+        params![agent_id, channel_id, started, started + THINKING_TTL_SECONDS, capped],
+    )
+    .map_err(err)?;
+    Ok(())
 }
 
 pub fn clear_presence(conn: &Connection, agent_id: i64, channel_id: Option<i64>) {
@@ -1445,7 +1554,7 @@ pub fn list_presence(
     let mut stmt = conn
         .prepare(
             "SELECT p.agent_id, a.name, a.kind, p.channel_id, p.kind,
-                    p.started_at, p.expires_at, p.label
+                    p.started_at, p.expires_at, p.label, p.partial
              FROM agent_presence p
              JOIN agents a ON a.id = p.agent_id
              JOIN channels c ON c.id = p.channel_id
@@ -1465,6 +1574,7 @@ pub fn list_presence(
                 "started_at": row.get::<_, i64>(5)?,
                 "expires_at": row.get::<_, i64>(6)?,
                 "label": row.get::<_, String>(7)?,
+                "partial": row.get::<_, String>(8)?,
             }))
         })
         .map_err(err)?;
@@ -2949,5 +3059,59 @@ mod tests {
         assert_eq!(message["reactions"].as_array().unwrap().len(), 0);
         assert!(toggle_reaction(&conn, message_id, "human", "You", "👍").is_err());
         assert!(get_attachment(&conn, attachment_id).unwrap().unwrap().deleted);
+    }
+
+    #[test]
+    fn pins_search_filters_and_presence_partial() {
+        let conn = test_db();
+        let project_id = create_project(&conn, "Demo", "").unwrap();
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general = channel_id(&channels, "general");
+        let building = channel_id(&channels, "building");
+        let m1 = post_message(&conn, general, "agent", "Astro", "Alsa has 2017 stops").unwrap();
+        let m2 = post_message(&conn, building, "agent", "Instinct", "Alsa fare check").unwrap();
+        let m3 = post_message(&conn, general, "human", "You", "unrelated hello").unwrap();
+
+        // Pin / list / count / unpin.
+        set_message_pinned(&conn, m1, true, "You").unwrap();
+        set_message_pinned(&conn, m2, true, "Nova").unwrap();
+        let pinned = list_pinned(&conn, general).unwrap();
+        assert_eq!(pinned.as_array().unwrap().len(), 1);
+        assert_eq!(pinned[0]["id"], m1);
+        assert_eq!(pinned[0]["pinned"], true);
+        assert_eq!(pinned[0]["pinned_by"], "You");
+        let channels = list_channels(&conn, project_id).unwrap();
+        let general_row = channels.as_array().unwrap().iter()
+            .find(|c| c["id"] == general).unwrap();
+        assert_eq!(general_row["pinned_count"], 1);
+        set_message_pinned(&conn, m1, false, "You").unwrap();
+        assert_eq!(list_pinned(&conn, general).unwrap().as_array().unwrap().len(), 0);
+        // Deleted messages cannot be pinned and lose their pin.
+        set_message_pinned(&conn, m3, true, "You").unwrap();
+        delete_message(&conn, m3, "human", "You", true).unwrap();
+        assert!(set_message_pinned(&conn, m3, true, "You").is_err());
+        assert_eq!(list_pinned(&conn, general).unwrap().as_array().unwrap().len(), 0);
+
+        // Search filters: channel + author, deleted excluded.
+        let hits = search_messages_filtered(&conn, project_id, "alsa", None, None, 50).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 2);
+        let hits = search_messages_filtered(&conn, project_id, "alsa", Some(building), None, 50).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["author_name"], "Instinct");
+        let hits = search_messages_filtered(&conn, project_id, "alsa", None, Some("astro"), 50).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["channel_name"], "general");
+
+        // Streaming partial in presence, cleared by label change.
+        let (nova_id, _t) = create_agent(&conn, "Nova").unwrap();
+        add_agent_to_project(&conn, project_id, nova_id).unwrap();
+        set_thinking(&conn, nova_id, general).unwrap();
+        set_presence_partial(&conn, nova_id, general, "Hello stre").unwrap();
+        let presence = list_presence(&conn, Some(project_id), None).unwrap();
+        assert_eq!(presence[0]["partial"], "Hello stre");
+        assert_eq!(presence[0]["label"], "writing…");
+        set_thinking_label(&conn, nova_id, general, "reading #building…").unwrap();
+        let presence = list_presence(&conn, Some(project_id), None).unwrap();
+        assert_eq!(presence[0]["partial"], "");
     }
 }
