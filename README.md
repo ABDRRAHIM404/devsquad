@@ -123,6 +123,8 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   **Ask @Nova** drops the quote + mention into the composer so you
   type your question and send, **Quote** inserts a markdown
   blockquote with attribution, **Copy** copies the selection.
+- **Optimisation (v0.8.2).** Streaming markdown throttled, keyed
+  sidebar rows, poll cadence split, content-visibility messages.
 - **Chat polish (v0.8.1).** Centered 760px column, message
   grouping + date separators, circular send, compact agent cards.
 - **Design tokens + purple theme (v0.8.0).** ChatGPT neutrals +

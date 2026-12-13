@@ -277,7 +277,7 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   flex: 1;
   min-height: 0;
   padding: 18px 18px 8px;
-  scroll-behavior: smooth;
+  scroll-behavior: auto; /* smooth only on explicit jumps (v0.8.2) */
 }
 
 #new-messages-pill {
@@ -1307,7 +1307,6 @@ h5.md-heading, h6.md-heading { font-size: 1em; }
   background: linear-gradient(135deg, rgba(139,92,246,0.85), rgba(37,99,235,0.85));
   border-color: rgba(255,255,255,0.55);
 }
-.message { position: relative; }
 .reaction-picker {
   position: absolute; z-index: 30; bottom: calc(100% - 6px); left: 49px;
   display: grid; grid-template-columns: repeat(6, 34px); gap: 2px;
@@ -1569,3 +1568,10 @@ button .icon{pointer-events:none}
   .message.actions-open .message-actions{opacity:1;pointer-events:auto}
   .agent .agent-actions .agent-icon-btn{display:grid}
 }
+
+/* v0.8.2 optimisation */
+.message{content-visibility:auto;contain-intrinsic-size:auto 72px}
+.presence-bubble{content-visibility:visible}
+.attach-img{min-width:min(320px,100%);min-height:180px;object-fit:contain;background:var(--surface-2);border-color:var(--border)}
+.attach-chip{background:var(--surface-2);border-color:var(--border);color:var(--text)!important}
+.attach-chip .attach-size{color:var(--text-2)}

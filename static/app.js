@@ -693,23 +693,32 @@ $("settings-form").onsubmit = async (event) => {
 
 function renderProjects() {
   const list = $("project-list");
-  list.innerHTML = "";
+  if (state.projects.length === 0) {
+    list.innerHTML = '<div class="empty-note">No projects yet.<br>Click + to create one.</div>';
+    return;
+  }
+  list.querySelector(".empty-note")?.remove();
+  const existing = new Map([...list.querySelectorAll("button[data-project-id]")]
+    .map((b) => [Number(b.dataset.projectId), b]));
+  const seen = new Set();
   for (const project of state.projects) {
-    const button = document.createElement("button");
-    // Unread total is known for the open project (its channels are
-    // the ones being polled); other projects show no badge.
+    seen.add(project.id);
     const unread = project.id === state.projectId ? state.totalUnread : 0;
-    button.innerHTML = `<span class="row-name">${escapeHtml(project.name)}</span>`
+    const html = `<span class="row-name">${escapeHtml(project.name)}</span>`
       + unreadBadgeHtml(unread);
+    let button = existing.get(project.id);
+    if (!button) {
+      button = document.createElement("button");
+      button.dataset.projectId = project.id;
+      button.onclick = () => openProject(project.id);
+    }
+    if (button.innerHTML !== html) button.innerHTML = html;
     button.title = project.description || project.name;
     button.className = (project.id === state.projectId ? "active" : "")
       + (unread > 0 ? " unread" : "");
-    button.onclick = () => openProject(project.id);
     list.appendChild(button);
   }
-  if (state.projects.length === 0) {
-    list.innerHTML = '<div class="empty-note">No projects yet.<br>Click + to create one.</div>';
-  }
+  for (const [id, button] of existing) if (!seen.has(id)) button.remove();
 }
 
 async function loadProjects() {
@@ -752,25 +761,35 @@ $("new-project").onclick = async () => {
 // ------------------------------------------------------------------ channels
 
 function renderChannels() {
+  // Keyed row reuse (v0.8.2): update rows in place, no full rebuild.
   const list = $("channel-list");
-  list.innerHTML = "";
+  const existing = new Map([...list.querySelectorAll("button[data-channel-id]")]
+    .map((b) => [Number(b.dataset.channelId), b]));
+  const seen = new Set();
   for (const channel of state.channels) {
+    seen.add(channel.id);
     const unread = state.unreadByChannel[channel.id] || 0;
     const isRules = channel.name === "rules";
-    const button = document.createElement("button");
-    button.innerHTML = (isRules
+    const html = (isRules
         ? `<span class="hash rules-icon" aria-hidden="true">📜</span>`
         : `<span class="hash">#</span>`)
       + `<span class="row-name">${escapeHtml(channel.name)}</span>`
       + unreadBadgeHtml(unread);
+    let button = existing.get(channel.id);
+    if (!button) {
+      button = document.createElement("button");
+      button.dataset.channelId = channel.id;
+      button.onclick = () => openChannel(channel.id);
+    }
+    if (button.innerHTML !== html) button.innerHTML = html;
     button.title = (channel.purpose || channel.name)
       + (unread > 0 ? ` — ${unread} unread` : "");
     button.className = (channel.id === state.channelId ? "active" : "")
       + (unread > 0 ? " unread" : "")
       + (isRules ? " rules-channel" : "");
-    button.onclick = () => openChannel(channel.id);
-    list.appendChild(button);
+    list.appendChild(button); // moves into order, keeps node identity
   }
+  for (const [id, button] of existing) if (!seen.has(id)) button.remove();
 }
 
 // Fetch channels (with message stats) and update unread badges.
@@ -1607,6 +1626,21 @@ function presenceElapsedText(startedAt) {
   return `${seconds}s`;
 }
 
+
+// Streaming render throttle (v0.8.2): markdown at most 1x/sec per
+// agent; between renders show plain text (append-only feel, cheap).
+const streamRenderCache = new Map();
+function streamBodyHtml(row, now = Date.now()) {
+  const cached = streamRenderCache.get(row.agent_id);
+  if (cached && cached.partial === row.partial) return cached.html;
+  if (cached && now - cached.at < 1000) {
+    return escapeHtml(row.partial).replace(/\n/g, "<br>");
+  }
+  const html = renderBody(row.partial);
+  streamRenderCache.set(row.agent_id, { partial: row.partial, html, at: now });
+  return html;
+}
+
 function renderPresence() {
   if (!messagesBox) return;
   // Typing bubbles belong at the latest messages, not in a
@@ -1642,7 +1676,7 @@ function renderPresence() {
           ${row.agent_kind === "api" ? `<button type="button" class="stop-btn" data-stop-agent="${row.agent_id}" title="Stop ${escapeAttr(row.agent_name)}" aria-label="Stop ${escapeAttr(row.agent_name)}">${icon("stop")} Stop</button>` : ""}
         </div>
         ${streaming
-          ? `<div class="bubble stream-bubble"><div class="message-body">${renderBody(row.partial)}<span class="stream-cursor" aria-hidden="true"></span></div></div>`
+          ? `<div class="bubble stream-bubble"><div class="message-body">${streamBodyHtml(row)}<span class="stream-cursor" aria-hidden="true"></span></div></div>`
           : `<div class="bubble typing-bubble">
           <span>${escapeHtml(row.agent_name)} ${verb}</span>
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
@@ -2596,15 +2630,20 @@ $("selection-copy").onclick = async () => {
   // stay current; messages in the open channel then count as
   // unread until the tab is visible again.
   let polling = false;
+  let pollTick = 0;
   async function poll() {
     if (polling) return;
     polling = true;
+    pollTick += 1;
     try {
       if (document.hidden) {
         await refreshChannels();
       } else {
+        // Cadence split (v0.8.2): tasks/agents every 3rd idle tick.
+        const slow = state.presence.length > 0 || pollTick % 3 === 1;
         await Promise.all([
-          loadMessages(), refreshChannels(), loadTasks(), loadAgents(), loadPresence(),
+          loadMessages(), refreshChannels(), loadPresence(),
+          ...(slow ? [loadTasks(), loadAgents()] : []),
         ]);
       }
     } catch (_) {

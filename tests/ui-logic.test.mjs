@@ -98,3 +98,11 @@ test("grouping + date labels (v0.8.1)", () => {
   const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
   assert.ok(css.includes("max-width:760px") && css.includes(".date-separator"));
 });
+
+test("optimisation assets (v0.8.2)", () => {
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  assert.ok(css.includes("content-visibility:auto"));
+  assert.ok(source.includes("streamBodyHtml"));
+  assert.ok(source.includes("data-channel-id") || source.includes("dataset.channelId"));
+  assert.ok(source.includes("pollTick % 3"));
+});
