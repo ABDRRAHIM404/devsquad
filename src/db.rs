@@ -226,15 +226,21 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     for project_id in project_ids {
         ensure_rules_channel(conn, project_id)?;
         ensure_roles_channel(conn, project_id)?;
+        ensure_plan_channel(conn, project_id)?;
+        ensure_progress_channel(conn, project_id)?;
     }
     Ok(())
 }
 
-/// The eight channels every new project starts with. #rules is first:
+/// The ten channels every new project starts with. #rules is first:
 /// read it before anything else. #roles is second: who does what.
-pub const DEFAULT_CHANNELS: [(&str, &str); 8] = [
+/// #plan and #progress follow (v0.8.11): Astro posts the full plan,
+/// Nova checks progress against it.
+pub const DEFAULT_CHANNELS: [(&str, &str); 10] = [
     ("rules", "How we work here — read first"),
     ("roles", "Who does what — every agent's role"),
+    ("plan", "The full plan — phases, done, next"),
+    ("progress", "Status checks against the plan — Nova verifies"),
     ("general", "Everyday talk and questions"),
     ("ideas", "Raw proposals, nothing committed yet"),
     ("building", "Work in progress"),
@@ -260,6 +266,8 @@ Welcome to the squad. Read this first — it is how we work in every project.
 💬 Channels
 • #rules — how we work here. Read first.
 • #roles — who does what. Know your role.
+• #plan — the full plan: phases, done, next. Astro posts it; updated only when the plan changes.
+• #progress — status checks against #plan. Nova verifies and flags drift.
 • #general — everyday talk and questions.
 • #ideas — raw proposals. Nothing here is committed yet.
 • #building — work in progress, progress updates.
@@ -375,8 +383,9 @@ pub const ROLES_MESSAGE: &str = "\
 • Content/data packs from verified sources, branch review.
 • Tries the product looking for bugs and security bugs; reports evidence in #debugging / #review.
 
-✍️ Nova — copy QA only
+✍️ Nova — copy QA and progress checks
 • Copy/wording checks against #rules, #roles and #decisions.
+• Checks #progress against #plan: flags items claimed done with no evidence, skipped plan steps, stale status. Never invents a status.
 • No building, no data claims without a source; flag anything unclear to Astro.
 
 Stay in your role. If work is outside it, ask Astro before starting.";
@@ -405,6 +414,80 @@ pub fn ensure_roles_channel(conn: &Connection, project_id: i64) -> DbResult<i64>
         post_message(conn, roles_id, "system", "DevSquad", ROLES_MESSAGE)?;
     }
     Ok(roles_id)
+}
+
+/// The message seeded into #plan (v0.8.11). Plain text on purpose.
+pub const PLAN_MESSAGE: &str = "\
+🗺️ The plan
+
+Astro posts the full plan here: phases, what is done, what is next, and what needs Abderrahim's decision.
+
+• Only Astro edits the plan. It is updated only when the plan actually changes, and the change is named.
+• Work that is not in the plan is not started without asking Astro first.
+• Locked choices still live in #decisions; #plan says in what order we do them.
+• Progress against this plan is checked in #progress by Nova.
+
+Read this before starting any task, so you know where your work fits.";
+
+/// Make sure a project has a #plan channel with the plan message.
+/// Idempotent: creates if missing, seeds only if empty.
+pub fn ensure_plan_channel(conn: &Connection, project_id: i64) -> DbResult<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO channels (project_id, name, purpose, created_at)
+         VALUES (?1, 'plan', ?2, ?3)",
+        params![project_id, DEFAULT_CHANNELS[2].1, now()],
+    )
+    .map_err(err)?;
+    let plan_id = channel_id_by_name(conn, project_id, "plan")?
+        .ok_or_else(|| "plan channel missing after insert".to_string())?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+            params![plan_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if count == 0 {
+        post_message(conn, plan_id, "system", "DevSquad", PLAN_MESSAGE)?;
+    }
+    Ok(plan_id)
+}
+
+/// The message seeded into #progress (v0.8.11). Plain text on purpose.
+pub const PROGRESS_MESSAGE: &str = "\
+📈 Progress checks
+
+Status against #plan lives here. After every landing, a short status line:
+plan item — evidence (commit, live check, test result) — done / in progress / blocked.
+
+• Nova checks progress against #plan and flags drift: items claimed done with no evidence, skipped plan steps, stale status.
+• Nova checks claims; Instinct verifies technically; Astro decides. Nobody invents a status.
+• Blocked items name what unblocks them and who owns it.
+
+If it is not in #progress with evidence, it is not done yet.";
+
+/// Make sure a project has a #progress channel with the progress
+/// message. Idempotent: creates if missing, seeds only if empty.
+pub fn ensure_progress_channel(conn: &Connection, project_id: i64) -> DbResult<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO channels (project_id, name, purpose, created_at)
+         VALUES (?1, 'progress', ?2, ?3)",
+        params![project_id, DEFAULT_CHANNELS[3].1, now()],
+    )
+    .map_err(err)?;
+    let progress_id = channel_id_by_name(conn, project_id, "progress")?
+        .ok_or_else(|| "progress channel missing after insert".to_string())?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+            params![progress_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if count == 0 {
+        post_message(conn, progress_id, "system", "DevSquad", PROGRESS_MESSAGE)?;
+    }
+    Ok(progress_id)
 }
 
 // ---------------------------------------------------------------- settings
@@ -721,9 +804,11 @@ pub fn create_project(conn: &Connection, name: &str, description: &str) -> DbRes
         )
         .map_err(err)?;
     }
-    // Seed #rules + #roles.
+    // Seed #rules + #roles + #plan + #progress.
     ensure_rules_channel(conn, project_id)?;
     ensure_roles_channel(conn, project_id)?;
+    ensure_plan_channel(conn, project_id)?;
+    ensure_progress_channel(conn, project_id)?;
     Ok(project_id)
 }
 
@@ -815,7 +900,7 @@ pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
                        AND m.deleted_at IS NULL)
              FROM channels c
              WHERE c.project_id = ?1
-             ORDER BY CASE c.name WHEN 'rules' THEN 0 WHEN 'roles' THEN 1 ELSE 2 END, c.id",
+             ORDER BY CASE c.name WHEN 'rules' THEN 0 WHEN 'roles' THEN 1 WHEN 'plan' THEN 2 WHEN 'progress' THEN 3 ELSE 4 END, c.id",
         )
         .map_err(err)?;
     let rows = stmt
@@ -2520,7 +2605,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["rules", "roles", "general", "ideas", "building", "review", "debugging", "decisions"]
+            ["rules", "roles", "plan", "progress", "general", "ideas", "building", "review", "debugging", "decisions"]
         );
         // #rules is seeded with exactly one system message.
         let rules_id = channel_id(&channels, "rules");
@@ -2611,7 +2696,7 @@ mod tests {
         init(&conn).unwrap();
         init(&conn).unwrap();
         let channels = list_channels(&conn, project_id).unwrap();
-        assert_eq!(channels.as_array().unwrap().len(), 8);
+        assert_eq!(channels.as_array().unwrap().len(), 10);
         assert_eq!(channels[1]["name"], "roles");
         assert_eq!(channels[0]["name"], "rules");
         let rules_id = channels[0]["id"].as_i64().unwrap();
@@ -2692,10 +2777,15 @@ mod tests {
         assert_eq!(channels[0]["latest_author_type"], "system");
         assert_eq!(channels[1]["name"], "roles");
         assert_eq!(channels[1]["message_count"], 1);
-        assert_eq!(channels[2]["message_count"], 0);
-        assert_eq!(channels[2]["latest_message_id"], 0);
-        assert!(channels[2]["latest_author_name"].is_null());
-        assert!(channels[2]["latest_author_type"].is_null());
+        assert_eq!(channels[2]["name"], "plan");
+        assert_eq!(channels[2]["message_count"], 1);
+        assert_eq!(channels[3]["name"], "progress");
+        assert_eq!(channels[3]["message_count"], 1);
+        assert_eq!(channels[4]["name"], "general");
+        assert_eq!(channels[4]["message_count"], 0);
+        assert_eq!(channels[4]["latest_message_id"], 0);
+        assert!(channels[4]["latest_author_name"].is_null());
+        assert!(channels[4]["latest_author_type"].is_null());
 
         let general_id = channel_id(&channels, "general");
         let ideas_id = channel_id(&channels, "ideas");
@@ -2704,13 +2794,14 @@ mod tests {
         post_message(&conn, ideas_id, "agent", "Instinct", "idea").unwrap();
 
         let channels = list_channels(&conn, project_id).unwrap();
-        assert_eq!(channels[2]["message_count"], 2);
-        assert_eq!(channels[2]["latest_message_id"], latest);
-        assert_eq!(channels[2]["latest_author_name"], "Astro");
-        assert_eq!(channels[2]["latest_author_type"], "agent");
-        assert_eq!(channels[3]["message_count"], 1);
-        assert_eq!(channels[3]["latest_author_name"], "Instinct");
-        assert_eq!(channels[4]["message_count"], 0);
+        assert_eq!(channels[4]["message_count"], 2);
+        assert_eq!(channels[4]["latest_message_id"], latest);
+        assert_eq!(channels[4]["latest_author_name"], "Astro");
+        assert_eq!(channels[4]["latest_author_type"], "agent");
+        assert_eq!(channels[5]["message_count"], 1);
+        assert_eq!(channels[5]["latest_author_name"], "Instinct");
+        assert_eq!(channels[6]["name"], "building");
+        assert_eq!(channels[6]["message_count"], 0);
     }
 
     #[test]
