@@ -192,6 +192,9 @@ fn main() {
     // The API assistant coordinator: @mentions of API agents are
     // answered in the background, in both serve and stdio modes.
     assistant::init(Arc::clone(&shared));
+    // Auto wake on @mention (v0.8.4): debounced wake email for
+    // external agents with a wake address.
+    wake::init_auto_wake(Arc::clone(&shared));
     match options.command.as_str() {
         "mcp-stdio" => run_mcp_stdio(shared, options.token),
         _ => {

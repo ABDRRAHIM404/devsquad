@@ -1376,8 +1376,15 @@ fn route_inner(
                 reply_to_id,
                 &stored,
             ) {
-                Ok((_id, final_body)) => {
+                Ok((id, final_body)) => {
                     assistant::on_message(channel_id, "agent", &session.agent_name, &final_body);
+                    crate::wake::on_message(
+                        id,
+                        channel_id,
+                        "agent",
+                        &session.agent_name,
+                        &final_body,
+                    );
                     redirect(&format!("/channels/{channel_id}"))
                 }
                 Err(e) => error_page(400, "Could not post", &e),

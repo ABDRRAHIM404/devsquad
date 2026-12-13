@@ -616,6 +616,35 @@ pub fn save_wake_transport(
     set_setting(conn, "wake_transport", transport.as_str())
 }
 
+/// Auto wake on @mention (v0.8.4). Defaults ON with a 10-second
+/// sleep window when never saved.
+pub fn get_auto_wake_config(conn: &Connection) -> DbResult<crate::wake::AutoWakeConfig> {
+    let defaults = crate::wake::AutoWakeConfig::default();
+    Ok(crate::wake::AutoWakeConfig {
+        enabled: get_setting(conn, "auto_wake_enabled")?
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(defaults.enabled),
+        debounce_seconds: get_setting(conn, "auto_wake_debounce_seconds")?
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v <= 300)
+            .unwrap_or(defaults.debounce_seconds),
+    })
+}
+
+pub fn save_auto_wake_config(
+    conn: &Connection,
+    config: crate::wake::AutoWakeConfig,
+) -> DbResult<crate::wake::AutoWakeConfig> {
+    let config = config.validated()?;
+    set_setting(conn, "auto_wake_enabled", if config.enabled { "1" } else { "0" })?;
+    set_setting(
+        conn,
+        "auto_wake_debounce_seconds",
+        &config.debounce_seconds.to_string(),
+    )?;
+    Ok(config)
+}
+
 pub fn create_project(conn: &Connection, name: &str, description: &str) -> DbResult<i64> {
     let name = name.trim();
     if name.is_empty() {
@@ -911,6 +940,39 @@ pub fn get_attachment(conn: &Connection, attachment_id: i64) -> DbResult<Option<
          JOIN channels c ON c.id = m.channel_id
          WHERE a.id = ?1",
         params![attachment_id],
+        |row| Ok(AttachmentRecord {
+            id: row.get(0)?,
+            message_id: row.get(1)?,
+            channel_id: row.get(2)?,
+            project_id: row.get(3)?,
+            filename: row.get(4)?,
+            content_type: row.get(5)?,
+            size: row.get(6)?,
+            stored_name: row.get(7)?,
+            deleted: row.get::<_, i64>(8)? != 0,
+        }),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// Latest non-deleted attachment with this filename in a project
+/// (case-insensitive), for Nova's read_attachment by name.
+pub fn find_attachment_by_filename(
+    conn: &Connection,
+    project_id: i64,
+    filename: &str,
+) -> DbResult<Option<AttachmentRecord>> {
+    conn.query_row(
+        "SELECT a.id, a.message_id, m.channel_id, c.project_id, a.filename,
+                a.content_type, a.size, a.stored_name, m.deleted_at IS NOT NULL
+         FROM message_attachments a
+         JOIN messages m ON m.id = a.message_id
+         JOIN channels c ON c.id = m.channel_id
+         WHERE c.project_id = ?1 AND lower(a.filename) = lower(?2)
+           AND m.deleted_at IS NULL
+         ORDER BY a.id DESC LIMIT 1",
+        params![project_id, filename.trim()],
         |row| Ok(AttachmentRecord {
             id: row.get(0)?,
             message_id: row.get(1)?,

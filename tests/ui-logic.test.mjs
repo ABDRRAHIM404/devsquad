@@ -116,3 +116,24 @@ test("a11y/mobile assets (v0.8.3)", () => {
   assert.ok(css.includes("env(safe-area-inset-bottom)"));
   assert.ok(css.includes("min-height:40px"));
 });
+
+test("mention dropdown click selects (delegated pointerdown, no hover re-render)", () => {
+  // Regression 13 Dec: mouseenter re-rendered the dropdown and
+  // destroyed the item under the cursor, so click never picked.
+  assert.ok(source.includes('$("mention-dropdown").addEventListener("pointerdown"'));
+  assert.ok(source.includes("event.preventDefault(); // keep composer focus/caret"));
+  assert.ok(source.includes("item.dataset.index = index"));
+  assert.ok(!source.includes('item.addEventListener("mouseenter"'));
+  assert.ok(!source.includes('item.addEventListener("mousedown"'));
+});
+
+test("visual fixes v0.8.5: pill unclipped, send centered, chips readable", () => {
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  assert.ok(css.includes(".message-actions{top:-18px;right:12px;z-index:20}"));
+  assert.ok(css.includes("content-visibility:visible;z-index:6"));
+  assert.ok(css.includes("#send-button{display:flex;align-items:center;justify-content:center;"));
+  assert.ok(css.includes("#send-button .icon{display:block"));
+  assert.ok(css.includes(".mention-chip{background:var(--accent-soft);color:var(--accent);"));
+  assert.ok(!source.includes('class="mention-chip" style="background:${profile.gradient}"'));
+  assert.ok(source.includes('class="mention-chip" style="--chip:${profile.text}"'));
+});

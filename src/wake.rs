@@ -33,10 +33,12 @@ use crate::db;
 use crate::proxy::ProxyConfig;
 use crate::server::SharedDb;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Minimum gap between wake emails (or API wakes) for one agent.
 pub const WAKE_COOLDOWN_SECONDS: i64 = 60;
@@ -307,6 +309,39 @@ impl WakeEmailConfig {
             WakeTransport::GmailApi => self.gmail.is_connected(),
             WakeTransport::Smtp => self.smtp.is_configured(),
         }
+    }
+}
+
+/// Auto wake on @mention (v0.8.4): the FIRST mention of an
+/// external agent with a wake email emails immediately (no delay
+/// slowing the agent down); then a sleep window collects further
+/// mentions into ONE follow-up email, so message-after-message
+/// mentions never spam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoWakeConfig {
+    pub enabled: bool,
+    pub debounce_seconds: u64,
+}
+
+impl Default for AutoWakeConfig {
+    fn default() -> Self {
+        AutoWakeConfig { enabled: true, debounce_seconds: 10 }
+    }
+}
+
+impl AutoWakeConfig {
+    pub fn validated(self) -> Result<Self, String> {
+        if self.debounce_seconds > 300 {
+            return Err("auto-wake sleep must be 0–300 seconds".into());
+        }
+        Ok(self)
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "debounce_seconds": self.debounce_seconds,
+        })
     }
 }
 
@@ -1146,6 +1181,349 @@ fn perform_wake_inner(
     }))
 }
 
+// ------------------------------------------------- auto wake on mention
+
+/// One mentioning message inside a pending auto-wake batch.
+#[derive(Debug, Clone)]
+struct MentionNote {
+    message_id: i64,
+    channel_name: String,
+    author_name: String,
+    body: String,
+}
+
+struct PendingBatch {
+    agent_id: i64,
+    agent_name: String,
+    project_id: i64,
+    project_name: String,
+    mentions: Vec<MentionNote>,
+    extra_mentions: usize,
+    deadline: Instant,
+}
+
+struct MentionEvent {
+    message_id: i64,
+    channel_id: i64,
+    author_type: String,
+    author_name: String,
+    body: String,
+}
+
+static AUTO_WAKE: OnceLock<Sender<MentionEvent>> = OnceLock::new();
+
+/// Start the auto-wake scheduler thread. Call once at startup.
+pub fn init_auto_wake(db: SharedDb) {
+    let sender = start_auto_wake(db);
+    let _ = AUTO_WAKE.set(sender);
+}
+
+/// Tell the scheduler a message was posted (admin UI, portal or
+/// MCP). Non-blocking, safe while holding the database lock: it
+/// only queues an event. API-agent and system messages never
+/// auto-wake anyone (no loops); the wake button's own #general
+/// post does not come through here, so it never double-emails.
+pub fn on_message(
+    message_id: i64,
+    channel_id: i64,
+    author_type: &str,
+    author_name: &str,
+    body: &str,
+) {
+    if author_type == "system" || !body.contains('@') {
+        return;
+    }
+    if let Some(sender) = AUTO_WAKE.get() {
+        let _ = sender.send(MentionEvent {
+            message_id,
+            channel_id,
+            author_type: author_type.to_string(),
+            author_name: author_name.to_string(),
+            body: body.to_string(),
+        });
+    }
+}
+
+fn start_auto_wake(db: SharedDb) -> Sender<MentionEvent> {
+    let (sender, receiver) = std::sync::mpsc::channel::<MentionEvent>();
+    std::thread::spawn(move || {
+        let mut scheduler = AutoWakeScheduler::new();
+        loop {
+            let timeout = scheduler
+                .next_deadline()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_secs(3600));
+            match receiver.recv_timeout(timeout) {
+                Ok(event) => scheduler.on_mention(&db, &event, Instant::now(), &send_wake_email),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    scheduler.flush_due(&db, Instant::now(), &send_wake_email);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    sender
+}
+
+type SendFn<'a> = dyn Fn(&WakeEmailConfig, &ProxyConfig, &str, &str, &str) -> Result<(), WakeError> + 'a;
+
+/// Debounce + cooldown state, split from the thread so tests can
+/// drive it with a fake clock and a mock transport.
+struct AutoWakeScheduler {
+    batches: HashMap<(i64, i64), PendingBatch>,
+    /// Sleep window end per agent+project: mentions before this
+    /// instant collect into one follow-up batch instead of
+    /// emailing again.
+    cooldown_until: HashMap<(i64, i64), Instant>,
+}
+
+impl AutoWakeScheduler {
+    fn new() -> Self {
+        AutoWakeScheduler { batches: HashMap::new(), cooldown_until: HashMap::new() }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.batches.values().map(|batch| batch.deadline).min()
+    }
+
+    /// Resolve who this message mentions and (re)arm their batch.
+    /// Only external member agents with a wake email; never the
+    /// author, never API agents (direct), never Manual agents.
+    fn on_mention(&mut self, db: &SharedDb, event: &MentionEvent, now: Instant, send: &SendFn) {
+        let resolved = {
+            let Ok(conn) = db.lock() else { return };
+            let Ok(config) = db::get_auto_wake_config(&conn) else { return };
+            if !config.enabled {
+                return;
+            }
+            // API agents never trigger wake email (loop guard).
+            if event.author_type == "agent"
+                && db::agent_kind_by_name(&conn, &event.author_name)
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("api")
+            {
+                return;
+            }
+            // Deleted before we looked: nothing to wake for.
+            match db::message_meta(&conn, event.message_id) {
+                Ok(Some((_, _, _, false))) => {}
+                _ => return,
+            }
+            let Ok(Some((project_id, channel_name, _))) =
+                db::get_channel(&conn, event.channel_id)
+            else {
+                return;
+            };
+            let Ok(Some((project_name, _))) = db::get_project(&conn, project_id) else {
+                return;
+            };
+            let Ok(agents) = db::list_agents(&conn, project_id) else { return };
+            let candidates: Vec<(i64, String)> = agents
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter(|a| {
+                            a["member"].as_bool() == Some(true)
+                                && a["kind"].as_str() != Some("api")
+                                && !a["wake_email"].as_str().unwrap_or("").trim().is_empty()
+                                && a["name"].as_str() != Some(event.author_name.as_str())
+                        })
+                        .filter_map(|a| {
+                            Some((a["id"].as_i64()?, a["name"].as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let names: Vec<String> = candidates.iter().map(|(_, name)| name.clone()).collect();
+            let mentioned = assistant::mentioned_names(&event.body, &names);
+            let targets: Vec<(i64, String)> = candidates
+                .into_iter()
+                .filter(|(_, name)| mentioned.contains(name))
+                .collect();
+            (config, project_id, project_name, channel_name, targets)
+        };
+        let (config, project_id, project_name, channel_name, targets) = resolved;
+        for (agent_id, agent_name) in targets {
+            let key = (agent_id, project_id);
+            let note = MentionNote {
+                message_id: event.message_id,
+                channel_name: channel_name.clone(),
+                author_name: event.author_name.clone(),
+                body: event.body.clone(),
+            };
+            if let Some(batch) = self.batches.get_mut(&key) {
+                // Inside the sleep window: collect, deadline stays
+                // at the window end (one follow-up email).
+                if batch.mentions.iter().any(|m| m.message_id == event.message_id) {
+                    continue;
+                }
+                if batch.mentions.len() >= 20 {
+                    batch.extra_mentions += 1;
+                } else {
+                    batch.mentions.push(note);
+                }
+                continue;
+            }
+            if let Some(until) = self.cooldown_until.get(&key) {
+                if *until > now {
+                    // Sleep window still running, no batch yet:
+                    // start collecting for the follow-up email.
+                    self.batches.insert(key, PendingBatch {
+                        agent_id,
+                        agent_name,
+                        project_id,
+                        project_name: project_name.clone(),
+                        mentions: vec![note],
+                        extra_mentions: 0,
+                        deadline: *until,
+                    });
+                    continue;
+                }
+            }
+            // First mention: email NOW, no quiet-period delay.
+            let batch = PendingBatch {
+                agent_id,
+                agent_name,
+                project_id,
+                project_name: project_name.clone(),
+                mentions: vec![note],
+                extra_mentions: 0,
+                deadline: now,
+            };
+            self.send_batch(db, batch, now, send);
+            let _ = config; // window length read again at send time
+        }
+    }
+
+    fn flush_due(&mut self, db: &SharedDb, now: Instant, send: &SendFn) {
+        let due: Vec<(i64, i64)> = self
+            .batches
+            .iter()
+            .filter(|(_, batch)| batch.deadline <= now)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            if let Some(batch) = self.batches.remove(&key) {
+                self.send_batch(db, batch, now, send);
+            }
+        }
+    }
+
+    fn send_batch(
+        &mut self,
+        db: &SharedDb,
+        mut batch: PendingBatch,
+        now: Instant,
+        send: &SendFn,
+    ) {
+        // Re-check everything at send time: toggle may have been
+        // turned off, messages deleted, agent removed/email cleared.
+        let prepared = {
+            let Ok(conn) = db.lock() else { return };
+            let config = match db::get_auto_wake_config(&conn) {
+                Ok(config) if config.enabled => config,
+                _ => return,
+            };
+            // Sleep window starts at this send whatever happens
+            // next, so failures/unconfigured never retry-storm.
+            self.cooldown_until.insert(
+                (batch.agent_id, batch.project_id),
+                now + Duration::from_secs(config.debounce_seconds),
+            );
+            batch.mentions.retain(|mention| {
+                matches!(
+                    db::message_meta(&conn, mention.message_id),
+                    Ok(Some((_, _, _, false)))
+                )
+            });
+            if batch.mentions.is_empty() && batch.extra_mentions == 0 {
+                return;
+            }
+            let Ok(agents) = db::list_agents(&conn, batch.project_id) else { return };
+            let wake_email = agents.as_array().and_then(|list| {
+                list.iter()
+                    .find(|a| {
+                        a["id"].as_i64() == Some(batch.agent_id)
+                            && a["member"].as_bool() == Some(true)
+                            && a["kind"].as_str() != Some("api")
+                    })
+                    .and_then(|a| a["wake_email"].as_str())
+                    .map(|email| email.trim().to_string())
+            });
+            let Some(wake_email) = wake_email.filter(|email| !email.is_empty()) else {
+                return;
+            };
+            let Ok(email_config) = db::get_wake_email_config(&conn) else { return };
+            if !email_config.is_configured() {
+                eprintln!(
+                    "auto-wake: mention email for {} skipped — wake email not set up",
+                    batch.agent_name
+                );
+                return;
+            }
+            let proxy = db::get_proxy_config(&conn).unwrap_or_default();
+            (wake_email, email_config, proxy)
+        };
+        let (wake_email, email_config, proxy) = prepared;
+        let (subject, body) = mention_email_text(&batch);
+        match send(&email_config, &proxy, &wake_email, &subject, &body) {
+            Ok(()) => {
+                if let Ok(conn) = db.lock() {
+                    db::set_last_woken(&conn, batch.agent_id, db::now());
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "auto-wake: mention email for {} failed: {}",
+                    batch.agent_name,
+                    error.describe()
+                );
+            }
+        }
+    }
+}
+
+/// Subject + body of a mention wake email: the mentioning
+/// message(s) themselves, so the agent knows exactly what it was
+/// called for. No tokens or secrets.
+fn mention_email_text(batch: &PendingBatch) -> (String, String) {
+    let subject = format!(
+        "Wake up — mentioned in DevSquad ({})",
+        batch.project_name
+    );
+    let count = batch.mentions.len() + batch.extra_mentions;
+    let mut body = format!(
+        "{}, wake up — you were @mentioned in DevSquad (\"{}\" project).\n\n",
+        batch.agent_name, batch.project_name
+    );
+    if count == 1 {
+        body.push_str("The message that mentioned you:\n\n");
+    } else {
+        body.push_str(&format!("{count} messages mentioned you:\n\n"));
+    }
+    for mention in &batch.mentions {
+        let snippet: String = mention.body.chars().take(500).collect();
+        let ellipsis = if mention.body.chars().count() > 500 { "…" } else { "" };
+        body.push_str(&format!(
+            "- #{} — {} (message {}): \"{snippet}{ellipsis}\"\n",
+            mention.channel_name, mention.author_name, mention.message_id
+        ));
+    }
+    if batch.extra_mentions > 0 {
+        body.push_str(&format!("- …and {} more mentioning messages\n", batch.extra_mentions));
+    }
+    body.push_str(
+        "\nCome to work now: check DevSquad, read the channel(s) above, \
+         and reply there. Project questions and decisions stay inside \
+         DevSquad — ask Abderrahim in #general if you need him.\n\n\
+         — sent by DevSquad auto wake on @mention",
+    );
+    (subject, body)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1427,6 +1805,184 @@ mod tests {
             let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
             assert_eq!(messages.as_array().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn auto_wake_first_instant_then_sleep_window_coalesces() {
+        let shared = test_shared_db();
+        let (project_id, general_id, astro_id) = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "movocco", "").unwrap();
+            let (astro, _) = db::create_agent(&conn, "Astro").unwrap();
+            db::add_agent_to_project(&conn, project_id, astro).unwrap();
+            db::set_agent_wake_email(&conn, astro, "astro@example.com").unwrap();
+            // Manual agent (no email) and API agent never auto-wake.
+            let (instinct, _) = db::create_agent(&conn, "Instinct").unwrap();
+            db::add_agent_to_project(&conn, project_id, instinct).unwrap();
+            let nova = db::create_api_agent(
+                &conn, "Nova", "http://127.0.0.1:9/v1", "mock", "nvapi-x1234",
+            )
+            .unwrap();
+            db::add_agent_to_project(&conn, project_id, nova).unwrap();
+            // Configured transport (mock sender replaces the wire).
+            db::save_smtp_config(&conn, SmtpConfig {
+                host: "smtp.example.com".into(), port: 587,
+                username: "me@example.com".into(), password: "app-password".into(),
+                from: String::new(),
+            }).unwrap();
+            db::save_wake_transport(&conn, WakeTransport::Smtp).unwrap();
+            db::save_auto_wake_config(&conn, AutoWakeConfig {
+                enabled: true, debounce_seconds: 10,
+            }).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            let general_id = channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+            (project_id, general_id, astro)
+        };
+        let _ = project_id;
+        let sent: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let send = {
+            let sent = Arc::clone(&sent);
+            move |_: &WakeEmailConfig, _: &ProxyConfig, to: &str, subject: &str, body: &str| {
+                sent.lock().unwrap().push((
+                    to.to_string(), subject.to_string(), body.to_string(),
+                ));
+                Ok(())
+            }
+        };
+        let post = |author_type: &str, author: &str, body: &str| -> MentionEvent {
+            let conn = shared.lock().unwrap();
+            let id = db::post_message(&conn, general_id, author_type, author, body).unwrap();
+            MentionEvent {
+                message_id: id, channel_id: general_id,
+                author_type: author_type.into(), author_name: author.into(),
+                body: body.into(),
+            }
+        };
+        let mut scheduler = AutoWakeScheduler::new();
+        let t0 = Instant::now();
+        // FIRST mention emails immediately — no delay.
+        scheduler.on_mention(&shared, &post("human", "You", "@Astro first"), t0, &send);
+        assert_eq!(sent.lock().unwrap().len(), 1, "first mention is instant");
+        // Burst inside the 10s sleep window collects, no new email.
+        scheduler.on_mention(
+            &shared, &post("human", "You", "@Astro second"), t0 + Duration::from_secs(5),
+            &send,
+        );
+        scheduler.on_mention(
+            &shared, &post("human", "You", "@Astro @Nova @Instinct third"),
+            t0 + Duration::from_secs(9), &send,
+        );
+        // Own mention never wakes the author.
+        scheduler.on_mention(
+            &shared, &post("agent", "Astro", "@Astro note to self"),
+            t0 + Duration::from_secs(9), &send,
+        );
+        assert_eq!(sent.lock().unwrap().len(), 1, "sleep window holds follow-ups");
+        scheduler.flush_due(&shared, t0 + Duration::from_secs(9), &send);
+        assert_eq!(sent.lock().unwrap().len(), 1, "window not over yet");
+        scheduler.flush_due(&shared, t0 + Duration::from_secs(10), &send);
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 2, "one follow-up batch: {sent:?}");
+            assert_eq!(sent[0].0, "astro@example.com");
+            assert_eq!(sent[0].1, "Wake up — mentioned in DevSquad (movocco)");
+            assert!(sent[0].2.contains("@Astro first"), "{}", sent[0].2);
+            assert!(!sent[0].2.contains("second"), "{}", sent[0].2);
+            assert!(sent[1].2.contains("@Astro second"), "{}", sent[1].2);
+            assert!(sent[1].2.contains("third"), "{}", sent[1].2);
+            assert!(sent[1].2.contains("#general"), "{}", sent[1].2);
+            assert!(!sent[1].2.contains("note to self"), "{}", sent[1].2);
+        }
+        {
+            let conn = shared.lock().unwrap();
+            let agents = db::list_agents(&conn, project_id).unwrap();
+            let astro = agents.as_array().unwrap().iter()
+                .find(|a| a["id"].as_i64() == Some(astro_id)).unwrap();
+            assert!(astro["last_woken_at"].as_i64().is_some());
+        }
+        // After the follow-up window, a fresh mention is instant again.
+        scheduler.on_mention(
+            &shared, &post("human", "You", "@Astro again"), t0 + Duration::from_secs(21),
+            &send,
+        );
+        assert_eq!(sent.lock().unwrap().len(), 3);
+        assert!(sent.lock().unwrap()[2].2.contains("@Astro again"));
+    }
+
+    #[test]
+    fn auto_wake_toggle_off_and_deleted_message_skip() {
+        let shared = test_shared_db();
+        let general_id = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "movocco", "").unwrap();
+            let (astro, _) = db::create_agent(&conn, "Astro").unwrap();
+            db::add_agent_to_project(&conn, project_id, astro).unwrap();
+            db::set_agent_wake_email(&conn, astro, "astro@example.com").unwrap();
+            db::save_smtp_config(&conn, SmtpConfig {
+                host: "smtp.example.com".into(), port: 587,
+                username: "me@example.com".into(), password: "app-password".into(),
+                from: String::new(),
+            }).unwrap();
+            db::save_wake_transport(&conn, WakeTransport::Smtp).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap()
+        };
+        let sent: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let send = {
+            let sent = Arc::clone(&sent);
+            move |_: &WakeEmailConfig, _: &ProxyConfig, to: &str, _: &str, _: &str| {
+                sent.lock().unwrap().push(to.to_string());
+                Ok(())
+            }
+        };
+        let mut scheduler = AutoWakeScheduler::new();
+        let t0 = Instant::now();
+        // Toggle OFF: mention schedules nothing.
+        let id = {
+            let conn = shared.lock().unwrap();
+            db::save_auto_wake_config(&conn, AutoWakeConfig {
+                enabled: false, debounce_seconds: 10,
+            }).unwrap();
+            db::post_message(&conn, general_id, "human", "You", "@Astro hi").unwrap()
+        };
+        scheduler.on_mention(&shared, &MentionEvent {
+            message_id: id, channel_id: general_id, author_type: "human".into(),
+            author_name: "You".into(), body: "@Astro hi".into(),
+        }, t0, &send);
+        assert!(scheduler.batches.is_empty());
+        assert_eq!(sent.lock().unwrap().len(), 0);
+        // Toggle ON: first mention instant; a follow-up collected
+        // in the sleep window but deleted before it ends sends
+        // nothing.
+        let first = {
+            let conn = shared.lock().unwrap();
+            db::save_auto_wake_config(&conn, AutoWakeConfig {
+                enabled: true, debounce_seconds: 10,
+            }).unwrap();
+            db::post_message(&conn, general_id, "human", "You", "@Astro wake").unwrap()
+        };
+        scheduler.on_mention(&shared, &MentionEvent {
+            message_id: first, channel_id: general_id, author_type: "human".into(),
+            author_name: "You".into(), body: "@Astro wake".into(),
+        }, t0, &send);
+        assert_eq!(sent.lock().unwrap().len(), 1, "instant first email");
+        let id = {
+            let conn = shared.lock().unwrap();
+            db::post_message(&conn, general_id, "human", "You", "@Astro gone soon").unwrap()
+        };
+        scheduler.on_mention(&shared, &MentionEvent {
+            message_id: id, channel_id: general_id, author_type: "human".into(),
+            author_name: "You".into(), body: "@Astro gone soon".into(),
+        }, t0 + Duration::from_secs(2), &send);
+        assert_eq!(scheduler.batches.len(), 1);
+        {
+            let conn = shared.lock().unwrap();
+            db::delete_message(&conn, id, "human", "You", true).unwrap();
+        }
+        scheduler.flush_due(&shared, t0 + Duration::from_secs(11), &send);
+        assert_eq!(sent.lock().unwrap().len(), 1, "deleted follow-up sends nothing");
     }
 
     #[test]

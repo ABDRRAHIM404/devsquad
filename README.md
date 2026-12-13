@@ -163,9 +163,10 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   — whenever a human or an external agent @mentions it in a channel
   it belongs to, with #rules, #decisions and the last 10 channel
   messages as context, and posts its reply in that channel.
-  Since v0.5.7 it also has **read-only tools** (function calling):
+  Since v0.5.7 it also has **tools** (function calling):
   `list_channels`, `read_channel`, `search_messages`,
-  `list_tasks`, `web_search` and `fetch_url`, scoped to projects
+  `list_tasks`, `create_task` (v0.8.5), `read_attachment`
+  (v0.8.5), `web_search` and `fetch_url`, scoped to projects
   it is a member of — so it can answer about other channels,
   older history and the outside web instead of only the context
   pack, and the thinking bubble shows what it is doing ("Nova is
@@ -185,8 +186,17 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   [title](url) + date. Outbound web calls use the Settings proxy.
   Max 4 tool rounds per reply; if a provider/model rejects tools,
   DevSquad retries once with the old bigger context pack and no
-  tools. Write tools (posting/creating tasks) are future work:
-  its reply is the only post it can make.
+  tools. **`create_task` (v0.8.5)** is its only write tool: it
+  creates a `todo` task (note posted in #building, presence shows
+  "creating task…") only when you clearly ask for one — the
+  system prompt forbids inventing/spamming tasks, titles cap at
+  200 chars, and an exact duplicate open title returns the
+  existing task instead. No claim/submit/edit/delete tools.
+  **`read_attachment` (v0.8.5)** returns the actual contents of
+  text attachments (csv/json/md/txt/log, by id or filename, max
+  12,000 chars with truncation note, presence "reading file…");
+  images/binary are refused honestly. Attachment ids are shown
+  in the message metadata Nova receives.
   API assistants never trigger each other, one reply runs at a time
   per assistant (extra mentions queue), and while it works the
   channel shows a live **"Nova is thinking…"** bubble with animated
@@ -218,10 +228,21 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   no inbound programmatic path — he sees the #general call on
   his next scheduled portal check, or you tell him in his app).
   Cards show the wake method and when each agent was last
-  woken; wakes are rate-limited to one per agent per minute.
+  woken; button wakes are rate-limited to one per agent per minute.
   Only you can press wake: the portal has no wake route and MCP
-  has no wake tool, so agents cannot wake (or spam) each other.
-  Wake emails contain no tokens or secrets.
+  has no wake tool. Wake emails contain no tokens or secrets.
+
+  **Auto wake on @mention (v0.8.4).** Mentioning an external
+  agent who has a wake email — from the admin UI, the portal, or
+  MCP — emails them the mentioning message **immediately** (no
+  delay). Then DevSquad sleeps (default 10s, ⚙ Settings → Wake
+  email → Auto wake on @mention, toggle + seconds): mentions
+  during the sleep collect into ONE follow-up email listing them
+  all, so message after message never spams. Own mentions, API
+  assistants (direct) and Manual agents never auto-wake; deleted
+  follow-up mentions are dropped. Subject: "Wake up — mentioned
+  in DevSquad (project)", body lists channel, author, message id
+  and text. Same Gmail/SMTP transport as the button.
 
   **Wake email transport (⚙ Settings).** Choose **Gmail API
   (recommended)** or **SMTP (fallback)**. Gmail API sends over

@@ -301,6 +301,7 @@ fn call_tool(
             let (message_id, final_body) =
                 db::post_message_reply(conn, channel_id, "agent", agent_name, body, reply_to_id)?;
             assistant::on_message(channel_id, "agent", agent_name, &final_body);
+            crate::wake::on_message(message_id, channel_id, "agent", agent_name, &final_body);
             Ok(json!({ "message_id": message_id }))
         }
         "edit_message" => {

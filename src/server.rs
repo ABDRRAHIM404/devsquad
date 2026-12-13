@@ -185,6 +185,7 @@ fn settings_json(
     config: &proxy::ProxyConfig,
     email: &wake::WakeEmailConfig,
     web_search: &crate::web::WebSearchConfig,
+    auto_wake: &wake::AutoWakeConfig,
 ) -> Value {
     let mut gmail = email.gmail.to_json();
     gmail["redirect_uri"] = json!(wake::gmail_redirect_uri(admin_port()));
@@ -195,6 +196,7 @@ fn settings_json(
         "gmail": gmail,
         "smtp": email.smtp.to_json(),
         "web_search": web_search.to_json(),
+        "auto_wake": auto_wake.to_json(),
     })
 }
 
@@ -411,6 +413,7 @@ fn post_message_multipart(
     ) {
         Ok((id, final_body)) => {
             assistant::on_message(channel_id, "human", "You", &final_body);
+            crate::wake::on_message(id, channel_id, "human", "You", &final_body);
             (200, json!({ "id": id }).to_string())
         }
         Err(e) => fail(400, &e),
@@ -728,7 +731,8 @@ fn route(
                 };
                 let proxy = db::get_proxy_config(&conn).unwrap_or_default();
                 let web_search = db::get_web_search_config(&conn).unwrap_or_default();
-                json_ok(settings_json(&proxy, &email, &web_search))
+                let auto_wake = db::get_auto_wake_config(&conn).unwrap_or_default();
+                json_ok(settings_json(&proxy, &email, &web_search, &auto_wake))
             }
             Err(e) => json_err(500, &e),
         };
@@ -1034,6 +1038,7 @@ fn route(
             match db::post_message_reply(&conn, channel_id, "human", "You", text, reply_to_id) {
                 Ok((id, final_body)) => {
                     assistant::on_message(channel_id, "human", "You", &final_body);
+                    crate::wake::on_message(id, channel_id, "human", "You", &final_body);
                     json_ok(json!({ "id": id }))
                 }
                 Err(e) => json_err(400, &e),
@@ -1276,11 +1281,15 @@ fn route(
                 db::get_proxy_config(&conn),
                 db::get_wake_email_config(&conn),
                 db::get_web_search_config(&conn),
+                db::get_auto_wake_config(&conn),
             ) {
-                (Ok(config), Ok(email), Ok(web_search)) => {
-                    json_ok(settings_json(&config, &email, &web_search))
+                (Ok(config), Ok(email), Ok(web_search), Ok(auto_wake)) => {
+                    json_ok(settings_json(&config, &email, &web_search, &auto_wake))
                 }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => json_err(500, &e),
+                (Err(e), _, _, _)
+                | (_, Err(e), _, _)
+                | (_, _, Err(e), _)
+                | (_, _, _, Err(e)) => json_err(500, &e),
             }
         }
         (Method::Put, ["api", "settings"]) | (Method::Patch, ["api", "settings"]) => {
@@ -1346,11 +1355,41 @@ fn route(
                     return json_err(400, &e);
                 }
             }
-            match (db::get_wake_email_config(&conn), db::get_web_search_config(&conn)) {
-                (Ok(email), Ok(web_search)) => {
-                    json_ok(settings_json(&config, &email, &web_search))
+            if let Some(section) = body.get("auto_wake") {
+                let saved_auto = db::get_auto_wake_config(&conn).unwrap_or_default();
+                let enabled = match section.get("enabled") {
+                    Some(Value::Bool(value)) => *value,
+                    Some(_) => return json_err(400, "auto_wake enabled must be true or false"),
+                    None => saved_auto.enabled,
+                };
+                let debounce_seconds = match section.get("debounce_seconds") {
+                    Some(value) => match value.as_u64() {
+                        Some(seconds) => seconds,
+                        None => {
+                            return json_err(
+                                400,
+                                "auto_wake sleep must be a whole number of seconds (0-300)",
+                            )
+                        }
+                    },
+                    None => saved_auto.debounce_seconds,
+                };
+                if let Err(e) = db::save_auto_wake_config(
+                    &conn,
+                    wake::AutoWakeConfig { enabled, debounce_seconds },
+                ) {
+                    return json_err(400, &e);
                 }
-                (Err(e), _) | (_, Err(e)) => json_err(500, &e),
+            }
+            match (
+                db::get_wake_email_config(&conn),
+                db::get_web_search_config(&conn),
+                db::get_auto_wake_config(&conn),
+            ) {
+                (Ok(email), Ok(web_search), Ok(auto_wake)) => {
+                    json_ok(settings_json(&config, &email, &web_search, &auto_wake))
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => json_err(500, &e),
             }
         }
 

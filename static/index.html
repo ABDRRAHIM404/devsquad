@@ -241,6 +241,27 @@
       </label>
     </div>
 
+    <div class="settings-row">
+      <div>
+        <div class="settings-label">Auto wake on @mention</div>
+        <div class="settings-hint">First @mention emails the agent instantly; further mentions collect into one follow-up</div>
+      </div>
+      <label class="switch">
+        <input id="settings-auto-wake-enabled" type="checkbox" checked>
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
+    </div>
+    <div class="settings-fields">
+      <div class="modal-field settings-port">
+        <label for="settings-auto-wake-debounce">Sleep between mention emails (seconds)</label>
+        <input id="settings-auto-wake-debounce" type="number" min="0" max="300" step="1"
+               placeholder="10" autocomplete="off">
+      </div>
+    </div>
+    <p class="modal-note">The first mention emails immediately. Then DevSquad sleeps
+      this long: mentions during the sleep are collected and sent as one
+      follow-up email — so message after message never spams the agent.</p>
+
     <div id="settings-gmail-fields">
       <p class="modal-note">Wake email must come <b>from your own Gmail</b> so Astro
         treats it as your instruction. Gmail API sends over HTTPS, so it works

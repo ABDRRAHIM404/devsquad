@@ -1592,3 +1592,23 @@ button.avatar{border:none;padding:0;cursor:pointer;font:inherit}
   #channel-list button,#project-list button{min-height:40px}
   #wake-squad{min-height:40px}
 }
+
+/* v0.8.5 visual fixes (screenshot 13 Dec) */
+/* 1) Hover actions pill: fully above the bubble, never clipped.
+   content-visibility:auto (v0.8.2) adds paint containment that
+   clipped the pill overflowing the message top; the hovered /
+   open message drops containment and stacks above neighbours. */
+.message:hover,.message:focus-within,.message.actions-open{
+  content-visibility:visible;z-index:6}
+.message-actions{top:-18px;right:12px;z-index:20}
+/* 2) Send arrow dead-center in the circular button: flex center,
+   no padding, icon block with no baseline offset. */
+#send-button{display:flex;align-items:center;justify-content:center;
+  padding:0;line-height:0}
+#send-button .icon{display:block;width:18px;height:18px;vertical-align:0;margin:0}
+/* 3) Mention chips readable both themes: accent-soft background +
+   accent text (contrast-checked tokens), agent identity only as
+   a subtle tinted border — no bright gradient pills. */
+.mention-chip{background:var(--accent-soft);color:var(--accent);
+  border:1px solid color-mix(in srgb,var(--chip,var(--accent)) 45%,transparent);
+  box-shadow:none;font-weight:600}

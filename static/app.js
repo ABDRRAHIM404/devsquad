@@ -381,6 +381,14 @@ function settingsValues() {
   };
 }
 
+function autoWakeValues() {
+  return {
+    enabled: $("settings-auto-wake-enabled").checked,
+    debounce_seconds: Math.min(300, Math.max(0,
+      Number($("settings-auto-wake-debounce").value) || 0)),
+  };
+}
+
 function wakeTransport() {
   return document.querySelector('input[name="wake-transport"]:checked')?.value || "gmail_api";
 }
@@ -475,6 +483,9 @@ function fillSettings(settings) {
   $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
   $("settings-proxy-host").value = settings.proxy.host || "";
   $("settings-proxy-port").value = settings.proxy.port || 8080;
+  const autoWake = settings.auto_wake || {};
+  $("settings-auto-wake-enabled").checked = autoWake.enabled !== false;
+  $("settings-auto-wake-debounce").value = autoWake.debounce_seconds ?? 10;
   const transport = settings.wake_transport || "gmail_api";
   for (const radio of document.querySelectorAll('input[name="wake-transport"]')) {
     radio.checked = radio.value === transport;
@@ -610,6 +621,7 @@ $("settings-smtp-test").onclick = async () => {
       method: "POST",
       body: JSON.stringify({
         wake_transport: wakeTransport(),
+        auto_wake: autoWakeValues(),
         gmail: gmailValues(),
         smtp: smtpValues(),
         proxy: settingsValues(),
@@ -884,7 +896,7 @@ function renderBody(body) {
     mentionNames: state.agents.map((a) => a.name),
     mentionHtml: (name, matched) => {
       const profile = profileFor(name, "agent");
-      return `<span class="mention-chip" style="background:${profile.gradient}">@${matched}</span>`;
+      return `<span class="mention-chip" style="--chip:${profile.text}">@${matched}</span>`;
     },
   });
 }
@@ -1742,6 +1754,7 @@ function renderMentionDropdown() {
     const item = document.createElement("button");
     item.type = "button";
     item.className = "mention-item" + (index === mention.active ? " active" : "");
+    item.dataset.index = index;
     item.setAttribute("role", "option");
     item.innerHTML = `
       ${avatarHtml(agent.name, "agent", false)}
@@ -1749,20 +1762,34 @@ function renderMentionDropdown() {
         <span class="mention-name" style="color:${profile.text}">@${escapeHtml(agent.name)}</span>
         <span class="mention-seen">${statusOf(agent.last_seen_at)} · ${lastSeenText(agent.last_seen_at)}</span>
       </span>`;
-    // mousedown (not click) + preventDefault keeps composer focus/caret.
-    item.addEventListener("mousedown", (event) => {
-      event.preventDefault();
-      pickMention(agent);
-    });
-    item.addEventListener("mouseenter", () => {
-      mention.active = index;
-      renderMentionDropdown();
-    });
     dropdown.appendChild(item);
   });
   dropdown.classList.remove("hidden");
   dropdown.children[mention.active]?.scrollIntoView({ block: "nearest" });
 }
+
+// Delegated on the container (survives re-renders). Bug fixed
+// 13 Dec: per-item mouseenter re-rendered the whole dropdown,
+// destroying the item under the cursor before mousedown landed,
+// so click never selected (only Enter worked). Hover now only
+// moves the .active class in place; pointerdown picks.
+$("mention-dropdown").addEventListener("pointerdown", (event) => {
+  const item = event.target.closest(".mention-item");
+  if (!item) return;
+  event.preventDefault(); // keep composer focus/caret
+  const agent = mention.items[Number(item.dataset.index)];
+  if (agent) pickMention(agent);
+});
+$("mention-dropdown").addEventListener("mouseover", (event) => {
+  const item = event.target.closest(".mention-item");
+  if (!item) return;
+  const index = Number(item.dataset.index);
+  if (index === mention.active) return;
+  mention.active = index;
+  for (const child of $("mention-dropdown").children) {
+    child.classList.toggle("active", Number(child.dataset.index) === index);
+  }
+});
 
 function updateMentionDropdown() {
   const caret = input.selectionStart ?? input.value.length;
