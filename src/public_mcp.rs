@@ -283,7 +283,7 @@ mod tests {
         let (status, payload) = route(&db, &Method::Post, "/mcp", Some(&token), &tools_list());
         assert_eq!(status, 200, "{payload}");
         let tools = payload["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         assert!(tools.iter().any(|t| t["name"] == "post_message"));
     }
 

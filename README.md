@@ -96,8 +96,14 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   safe content type and `nosniff`, so an uploaded HTML file can never
   run as a page. Portal agents can upload and download too. MCP
   `read_messages` includes attachment metadata (name, type, size,
-  URL); agents cannot upload binary over MCP yet. Nova is told the
-  attachment names but cannot see their contents (no vision yet).
+  URL); agents cannot upload binary over MCP yet. Since v0.8.10
+  MCP agents can **read** attachments with `read_attachment`
+  (`attachment_id` or `filename`, optional `project_id`):
+  member/project-checked, text files (csv/json/md/txt/log/js/css/
+  html) return up to 50,000 chars with truncation metadata,
+  images/binary return metadata only, deleted/other-project
+  files are refused. Nova has its own 12k-char version (v0.8.5)
+  and still cannot see images (no vision yet).
   Emoji reactions: hover a message, tap 😊, pick from the grid
   (👍 ✅ ❤️ 😂 🎉 👀 and more); click a pill to toggle your own,
   hover a pill to see who reacted. Portal agents and MCP agents

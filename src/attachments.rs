@@ -183,13 +183,18 @@ pub fn store_uploads(uploads: &[Upload]) -> Result<Vec<StoredAttachment>, String
 /// Read a stored file back. `stored_name` comes from our own
 /// database, but is still validated as a bare filename.
 pub fn read_stored(stored_name: &str) -> Result<Vec<u8>, String> {
+    read_stored_from(&dir(), stored_name)
+}
+
+/// Same as `read_stored`, from an explicit directory (tests).
+pub fn read_stored_from(dir: &Path, stored_name: &str) -> Result<Vec<u8>, String> {
     if stored_name.is_empty()
         || stored_name.contains(['/', '\\'])
         || stored_name.contains("..")
     {
         return Err("bad attachment name".into());
     }
-    std::fs::read(dir().join(stored_name)).map_err(|e| format!("attachment file missing: {e}"))
+    std::fs::read(dir.join(stored_name)).map_err(|e| format!("attachment file missing: {e}"))
 }
 
 // ------------------------------------------------------------ multipart
