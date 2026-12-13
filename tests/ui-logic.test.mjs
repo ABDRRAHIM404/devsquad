@@ -18,9 +18,9 @@ function extract(name) {
   throw new Error(`unterminated ${name}`);
 }
 const factory = new Function(
-  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n` +
-  "return { highlightText, quoteSelectionText };");
-const { highlightText, quoteSelectionText } = factory();
+  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n` +
+  "return { highlightText, quoteSelectionText, toastVariant };");
+const { highlightText, quoteSelectionText, toastVariant } = factory();
 
 test("highlight wraps matches and escapes HTML", () => {
   assert.equal(
@@ -53,4 +53,18 @@ test("search/pins/selection/streaming assets are wired", () => {
       readFileSync(new URL("../static/style.css", import.meta.url), "utf8").includes(needle),
       needle);
   }
+});
+
+test("toast variants: success/error/info, unknown falls back to info", () => {
+  assert.equal(toastVariant("success"), "success");
+  assert.equal(toastVariant("error"), "error");
+  assert.equal(toastVariant("info"), "info");
+  assert.equal(toastVariant(undefined), "info");
+  assert.equal(toastVariant("banana"), "info");
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  for (const cls of ["#toast.toast-success", "#toast.toast-error", "#toast.toast-info"])
+    assert.ok(css.includes(cls), cls);
+  // Success call sites are green, failures red.
+  assert.ok(source.includes('showToast("Message copied", "success")'));
+  assert.ok(source.includes('showToast(error.message, "error")'));
 });

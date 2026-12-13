@@ -123,6 +123,8 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   **Ask @Nova** drops the quote + mention into the composer so you
   type your question and send, **Quote** inserts a markdown
   blockquote with attribution, **Copy** copies the selection.
+- **Toast colors (v0.7.2).** Success toasts are green, errors red,
+  neutral info purple.
 - **Stop button (v0.7.1).** While an API assistant is thinking or
   streaming, a **⏹ Stop** button sits on its bubble and its agent
   card. Pressing it cancels the current reply *and* any queued

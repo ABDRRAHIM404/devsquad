@@ -136,10 +136,19 @@ function statusOf(epochSeconds) {
 }
 
 let toastTimer = null;
-function showToast(message) {
+// Toast variants (v0.7.2): success = green, error = red,
+// info = neutral purple. Unknown types fall back to info.
+function toastVariant(type) {
+  return ["success", "error", "info"].includes(type) ? type : "info";
+}
+function showToast(message, type = "info") {
+  const variant = toastVariant(type);
   const toast = $("toast");
-  toast.textContent = message;
-  toast.classList.remove("hidden");
+  const icon = variant === "success" ? "✓ " : variant === "error" ? "⚠ " : "";
+  toast.textContent = icon + message;
+  toast.className = `toast-${variant}`;
+  toast.setAttribute("role", variant === "error" ? "alert" : "status");
+  toast.setAttribute("aria-live", variant === "error" ? "assertive" : "polite");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toast.classList.add("hidden"), 4200);
 }
@@ -474,7 +483,7 @@ $("open-settings").onclick = async () => {
   try {
     fillSettings(await api("/api/settings"));
   } catch (error) {
-    showToast(`Could not load settings: ${error.message}`);
+    showToast(`Could not load settings: ${error.message}`, "error");
     return;
   }
   $("settings-dialog").classList.remove("hidden");
@@ -631,7 +640,7 @@ $("settings-form").onsubmit = async (event) => {
       ? "Settings saved — wake email ready 🔔"
       : settings.proxy.enabled
         ? `Proxy on: ${settings.proxy_url}`
-        : "Settings saved — proxy off, direct connection");
+        : "Settings saved — proxy off, direct connection", "success");
   } catch (error) {
     showSettingsResult(`❌ ${error.message}`, false);
   } finally {
@@ -696,7 +705,7 @@ $("new-project").onclick = async () => {
     });
     await loadProjects();
     await openProject(created.id);
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 };
 
 // ------------------------------------------------------------------ channels
@@ -787,7 +796,7 @@ async function openChannel(channelId) {
 }
 
 $("new-channel").onclick = async () => {
-  if (!state.projectId) return showToast("Create or pick a project first.");
+  if (!state.projectId) return showToast("Create or pick a project first.", "error");
   const values = await askForm("New channel", [
     { name: "name", label: "Channel name (one word)", required: true, placeholder: "announcements" },
     { name: "purpose", label: "What is this channel for? (optional)" },
@@ -800,7 +809,7 @@ $("new-channel").onclick = async () => {
     });
     await refreshChannels();
     await openChannel(created.id);
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 };
 
 // ------------------------------------------------------------------ messages
@@ -869,7 +878,7 @@ async function toggleReaction(message, emoji) {
     message.reactions = result.reactions || [];
     messagesBox.querySelector(`[data-message-id="${message.id}"]`)
       ?.replaceWith(messageNode(message, false));
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 function closeReactionPicker() {
@@ -990,7 +999,7 @@ async function copyMessage(message) {
     document.execCommand("copy");
     helper.remove();
   }
-  showToast("Message copied");
+  showToast("Message copied", "success");
 }
 
 function startEditMessage(message, node) {
@@ -1019,7 +1028,7 @@ function startEditMessage(message, node) {
   };
   box.querySelector(".edit-save").onclick = async () => {
     const text = editor.value.trim();
-    if (!text) return showToast("Message is empty");
+    if (!text) return showToast("Message is empty", "error");
     try {
       await api(`/api/messages/${message.id}`, {
         method: "PATCH",
@@ -1028,7 +1037,7 @@ function startEditMessage(message, node) {
       message.body = text;
       message.edited_at = Math.floor(Date.now() / 1000);
       node.replaceWith(messageNode(message, false));
-    } catch (error) { showToast(error.message); }
+    } catch (error) { showToast(error.message, "error"); }
   };
 }
 
@@ -1047,7 +1056,7 @@ async function deleteMessage(message) {
     message.reactions = [];
     messagesBox.querySelector(`[data-message-id="${message.id}"]`)
       ?.replaceWith(messageNode(message, false));
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 messagesBox.addEventListener("click", (event) => {
@@ -1397,15 +1406,15 @@ function renderAttachmentTray() {
 function addPendingFiles(files) {
   for (const file of files) {
     if (state.pendingAttachments.length >= MAX_ATTACHMENTS) {
-      showToast(`Max ${MAX_ATTACHMENTS} attachments per message`);
+      showToast(`Max ${MAX_ATTACHMENTS} attachments per message`, "error");
       break;
     }
     if (file.size === 0) {
-      showToast(`${file.name} is empty`);
+      showToast(`${file.name} is empty`, "error");
       continue;
     }
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      showToast(`${file.name} is too large (max 10 MB)`);
+      showToast(`${file.name} is too large (max 10 MB)`, "error");
       continue;
     }
     state.pendingAttachments.push({
@@ -1495,7 +1504,7 @@ $("message-form").onsubmit = async (event) => {
   } catch (error) {
     input.value = body;
     autoResizeComposer();
-    showToast(error.message);
+    showToast(error.message, "error");
   }
   input.focus();
 };
@@ -1807,7 +1816,7 @@ async function editTask(task) {
       body: JSON.stringify(values),
     });
     await loadTasks();
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 async function deleteTask(task) {
@@ -1819,7 +1828,7 @@ async function deleteTask(task) {
   try {
     await api(`/api/tasks/${task.id}`, { method: "DELETE" });
     await loadTasks();
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 async function setTaskStatus(taskId, status) {
@@ -1829,11 +1838,11 @@ async function setTaskStatus(taskId, status) {
       body: JSON.stringify({ status }),
     });
     await loadTasks();
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 $("new-task").onclick = async () => {
-  if (!state.projectId) return showToast("Create or pick a project first.");
+  if (!state.projectId) return showToast("Create or pick a project first.", "error");
   const values = await askForm("New task", [
     { name: "title", label: "Task title", required: true },
     { name: "description", label: "Description (optional)", textarea: true },
@@ -1845,7 +1854,7 @@ $("new-task").onclick = async () => {
       body: JSON.stringify(values),
     });
     await loadTasks();
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 };
 
 // -------------------------------------------------------------------- wake up
@@ -1870,14 +1879,14 @@ function wokenText(epochSeconds) {
 async function stopAgent(agentId, agentName) {
   try {
     const result = await api(`/api/agents/${agentId}/stop`, { method: "POST", body: "{}" });
-    showToast(result.stopped ? `⏹ Stopping ${agentName}…` : `${agentName} was not working`);
+    showToast(result.stopped ? `⏹ Stopping ${agentName}…` : `${agentName} was not working`, result.stopped ? "success" : "info");
     state.presenceSignature = "";
     loadPresence().catch(() => {});
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 async function wakeAgents(agentId = null) {
-  if (!state.projectId) return showToast("Create or pick a project first.");
+  if (!state.projectId) return showToast("Create or pick a project first.", "error");
   const button = $("wake-squad");
   button.disabled = true;
   try {
@@ -1891,10 +1900,10 @@ async function wakeAgents(agentId = null) {
     for (const skipped of result.skipped || []) {
       parts.push(`${skipped.name}: ${skipped.reason}`);
     }
-    showToast(parts.join(" · ") || "Nobody to wake");
+    showToast(parts.join(" · ") || "Nobody to wake", (result.woken?.length || result.emailed?.length) ? "success" : "info");
     await Promise.all([loadAgents(), loadMessages()]);
   } catch (error) {
-    showToast(`Wake failed: ${error.message}`);
+    showToast(`Wake failed: ${error.message}`, "error");
   } finally {
     button.disabled = false;
   }
@@ -2019,7 +2028,7 @@ function renderAgents() {
             body: JSON.stringify({ agent_id: agent.id }),
           });
           await loadAgents();
-        } catch (error) { showToast(error.message); }
+        } catch (error) { showToast(error.message, "error"); }
       };
       actions.appendChild(add);
     }
@@ -2132,7 +2141,7 @@ $("agent-form").onsubmit = async (event) => {
         body: JSON.stringify({ wake_email: $("agent-wake-email").value.trim() }),
       });
       closeAgentDialog();
-      showToast("Wake email saved");
+      showToast("Wake email saved", "success");
     } else if (editingAgentId) {
       await api(`/api/agents/${editingAgentId}`, {
         method: "PATCH",
@@ -2143,7 +2152,7 @@ $("agent-form").onsubmit = async (event) => {
         }),
       });
       closeAgentDialog();
-      showToast("API assistant updated");
+      showToast("API assistant updated", "success");
     } else if (agentDialogKind() === "api") {
       const name = $("agent-name").value.trim();
       await api("/api/agents", {
@@ -2158,7 +2167,7 @@ $("agent-form").onsubmit = async (event) => {
         }),
       });
       closeAgentDialog();
-      showToast(`@${name} is in the squad — mention it in any channel`);
+      showToast(`@${name} is in the squad — mention it in any channel`, "success");
     } else {
       const created = await api("/api/agents", {
         method: "POST",
@@ -2175,7 +2184,7 @@ $("agent-form").onsubmit = async (event) => {
     await loadAgents();
   } catch (error) {
     if (agentDialogKind() === "api") showAgentTestResult(`❌ ${error.message}`, false);
-    else showToast(error.message);
+    else showToast(error.message, "error");
   } finally {
     button.disabled = false;
   }
@@ -2192,11 +2201,11 @@ async function deleteAgent(agent) {
   try {
     await api(`/api/agents/${agent.id}`, { method: "DELETE" });
     await loadAgents();
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 $("new-agent").onclick = () => {
-  if (!state.projectId) return showToast("Create or pick a project first.");
+  if (!state.projectId) return showToast("Create or pick a project first.", "error");
   openAgentDialog();
 };
 
@@ -2284,8 +2293,8 @@ async function togglePin(message) {
       ?.replaceWith(messageNode(message, false));
     state.channelsSignature = "";
     await refreshChannels();
-    showToast(result.pinned ? "📌 Message pinned" : "Message unpinned");
-  } catch (error) { showToast(error.message); }
+    showToast(result.pinned ? "📌 Message pinned" : "Message unpinned", "success");
+  } catch (error) { showToast(error.message, "error"); }
 }
 
 async function openPinnedList() {
@@ -2324,7 +2333,7 @@ async function openPinnedList() {
       list.appendChild(item);
     }
     $("pinned-dialog").classList.remove("hidden");
-  } catch (error) { showToast(error.message); }
+  } catch (error) { showToast(error.message, "error"); }
 }
 $("pinned-bar").onclick = openPinnedList;
 $("pinned-close").onclick = () => $("pinned-dialog").classList.add("hidden");
@@ -2332,7 +2341,7 @@ $("pinned-close").onclick = () => $("pinned-dialog").classList.add("hidden");
 // --- search dialog
 let searchTimer = null;
 function openSearch() {
-  if (!state.projectId) return showToast("Pick a project first.");
+  if (!state.projectId) return showToast("Pick a project first.", "error");
   const select = $("search-channel");
   select.innerHTML = '<option value="">All channels</option>'
     + state.channels.map((c) =>
@@ -2478,7 +2487,7 @@ $("selection-copy").onclick = async () => {
   const text = selectionState.text;
   hideSelectionToolbar();
   try { await navigator.clipboard.writeText(text); } catch (_) { /* clipboard unavailable */ }
-  showToast("Selection copied");
+  showToast("Selection copied", "success");
 };
 
 // ---------------------------------------------------------------------- start
@@ -2488,7 +2497,7 @@ $("selection-copy").onclick = async () => {
     await loadProjects();
     if (state.projects.length > 0) await openProject(state.projects[0].id);
   } catch (error) {
-    showToast(`Could not load DevSquad: ${error.message}`);
+    showToast(`Could not load DevSquad: ${error.message}`, "error");
   }
   // Poll for new messages, channels (unread badges), tasks and
   // agent activity. Cheap by design: never overlapping, fetches in
