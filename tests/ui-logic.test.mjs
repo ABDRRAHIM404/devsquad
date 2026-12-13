@@ -18,9 +18,9 @@ function extract(name) {
   throw new Error(`unterminated ${name}`);
 }
 const factory = new Function(
-  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n` +
-  "return { highlightText, quoteSelectionText, toastVariant };");
-const { highlightText, quoteSelectionText, toastVariant } = factory();
+  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n${extract("resolveTheme")}\n` +
+  "return { highlightText, quoteSelectionText, toastVariant, resolveTheme };");
+const { highlightText, quoteSelectionText, toastVariant, resolveTheme } = factory();
 
 test("highlight wraps matches and escapes HTML", () => {
   assert.equal(
@@ -67,4 +67,21 @@ test("toast variants: success/error/info, unknown falls back to info", () => {
   // Success call sites are green, failures red.
   assert.ok(source.includes('showToast("Message copied", "success")'));
   assert.ok(source.includes('showToast(error.message, "error")'));
+});
+
+test("theme resolve + tokens + svg icons + datalist (v0.8.0)", () => {
+  assert.equal(resolveTheme("light", true), "light");
+  assert.equal(resolveTheme("dark", false), "dark");
+  assert.equal(resolveTheme("system", true), "dark");
+  assert.equal(resolveTheme("system", false), "light");
+  assert.equal(resolveTheme("banana", true), "dark");
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  for (const needle of ["--accent:#7C3AED", "--accent:#A78BFA", '[data-theme="dark"]', ":focus-visible"])
+    assert.ok(css.includes(needle), needle);
+  assert.ok(html.includes('id="settings-theme"'));
+  assert.ok(html.includes("<svg"));
+  assert.ok(!html.includes("gpt-oss-20b") && !html.includes("nemotron-3-super"));
+  assert.ok(html.includes("nemotron-3.5-lightning-30b-a3b"));
+  assert.ok(html.includes("minimaxai/minimax-m3.1-flash"));
 });

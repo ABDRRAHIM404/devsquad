@@ -32,6 +32,47 @@ const state = {
 };
 
 const $ = (id) => document.getElementById(id);
+// ------------------------------------------------------------- theme (v0.8.0)
+// ChatGPT neutrals + purple accent; system/light/dark in Settings,
+// stored in localStorage, resolved onto <html data-theme>.
+const THEME_KEY = "devsquad:theme";
+function resolveTheme(choice, systemDark) {
+  if (choice === "light" || choice === "dark") return choice;
+  return systemDark ? "dark" : "light";
+}
+function applyTheme() {
+  const choice = localStorage.getItem(THEME_KEY) || "system";
+  const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  document.documentElement.dataset.theme = resolveTheme(choice, dark);
+  const select = $("settings-theme");
+  if (select) select.value = choice;
+}
+applyTheme();
+window.matchMedia("(prefers-color-scheme: dark)")
+  .addEventListener?.("change", applyTheme);
+document.addEventListener("DOMContentLoaded", () => {
+  applyTheme();
+  $("settings-theme")?.addEventListener("change", (event) => {
+    localStorage.setItem(THEME_KEY, event.target.value);
+    applyTheme();
+  });
+});
+
+// Inline SVG icon set (v0.8.0) replacing emoji UI icons.
+const ICON_PATHS = {
+  smile: '<circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><path d="M9 9h.01M15 9h.01"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  reply: '<path d="M9 17l-5-5 5-5"/><path d="M4 12h9a7 7 0 0 1 7 7v1"/>',
+  pin: '<path d="M12 17v5"/><path d="M9 3h6l1 7 3 3H5l3-3z"/>',
+  edit: '<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>',
+  trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+};
+function icon(name) {
+  return `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
+}
+
 const input = $("message-input");
 const messagesBox = $("messages");
 
@@ -927,7 +968,7 @@ function messageNode(message, animate) {
   const edited = message.edited_at && !message.deleted
     ? `<span class="edited-label">(edited)</span>` : "";
   const pinnedMark = message.pinned
-    ? `<span class="pinned-mark" title="Pinned${message.pinned_by ? ` by ${escapeAttr(message.pinned_by)}` : ""}">📌</span>` : "";
+    ? `<span class="pinned-mark" title="Pinned${message.pinned_by ? ` by ${escapeAttr(message.pinned_by)}` : ""}">${icon("pin")}</span>` : "";
   const bodyHtml = message.deleted
     ? `<span class="deleted-text">message deleted</span>`
     : renderBody(message.body);
@@ -935,12 +976,12 @@ function messageNode(message, animate) {
   // chat. Edit only own human messages; delete any (human admin).
   const actions = message.deleted ? "" : `
     <div class="message-actions" role="group" aria-label="Message actions">
-      <button type="button" data-action="react" title="Add reaction" aria-label="Add reaction">😊</button>
-      <button type="button" data-action="copy" title="Copy message" aria-label="Copy message">⧉</button>
-      <button type="button" data-action="reply" title="Reply" aria-label="Reply">↩</button>
-      <button type="button" data-action="pin" title="${message.pinned ? "Unpin message" : "Pin message"}" aria-label="${message.pinned ? "Unpin message" : "Pin message"}">📌</button>
-      ${mine ? `<button type="button" data-action="edit" title="Edit message" aria-label="Edit message">✎</button>` : ""}
-      <button type="button" data-action="delete" class="danger" title="Delete message" aria-label="Delete message">🗑</button>
+      <button type="button" data-action="react" title="Add reaction" aria-label="Add reaction">${icon("smile")}</button>
+      <button type="button" data-action="copy" title="Copy message" aria-label="Copy message">${icon("copy")}</button>
+      <button type="button" data-action="reply" title="Reply" aria-label="Reply">${icon("reply")}</button>
+      <button type="button" data-action="pin" title="${message.pinned ? "Unpin message" : "Pin message"}" aria-label="${message.pinned ? "Unpin message" : "Pin message"}">${icon("pin")}</button>
+      ${mine ? `<button type="button" data-action="edit" title="Edit message" aria-label="Edit message">${icon("edit")}</button>` : ""}
+      <button type="button" data-action="delete" class="danger" title="Delete message" aria-label="Delete message">${icon("trash")}</button>
     </div>`;
   div.innerHTML = `
     ${avatarHtml(message.author_name, message.author_type, clickable)}
@@ -1551,7 +1592,7 @@ function renderPresence() {
             data-mention="${escapeAttr(row.agent_name)}"
             title="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</span>
           <span class="time presence-elapsed" data-started-at="${row.started_at}">${presenceElapsedText(row.started_at)}</span>
-          ${row.agent_kind === "api" ? `<button type="button" class="stop-btn" data-stop-agent="${row.agent_id}" title="Stop ${escapeAttr(row.agent_name)}" aria-label="Stop ${escapeAttr(row.agent_name)}">⏹ Stop</button>` : ""}
+          ${row.agent_kind === "api" ? `<button type="button" class="stop-btn" data-stop-agent="${row.agent_id}" title="Stop ${escapeAttr(row.agent_name)}" aria-label="Stop ${escapeAttr(row.agent_name)}">${icon("stop")} Stop</button>` : ""}
         </div>
         ${streaming
           ? `<div class="bubble stream-bubble"><div class="message-body">${renderBody(row.partial)}<span class="stream-cursor" aria-hidden="true"></span></div></div>`
@@ -1786,13 +1827,13 @@ async function loadTasks() {
     }
     const edit = document.createElement("button");
     edit.className = "edit-task";
-    edit.textContent = "✎ Edit";
+    edit.innerHTML = icon("edit") + " Edit";
     edit.setAttribute("aria-label", `Edit task #${task.id}`);
     edit.title = "Edit this task";
     edit.onclick = () => editTask(task);
     const del = document.createElement("button");
     del.className = "delete-task";
-    del.textContent = "🗑 Delete";
+    del.innerHTML = icon("trash") + " Delete";
     del.setAttribute("aria-label", `Delete task #${task.id}`);
     del.title = "Delete this task";
     del.onclick = () => deleteTask(task);
@@ -1979,7 +2020,7 @@ function renderAgents() {
     if (isApi && agent.thinking) {
       const stop = document.createElement("button");
       stop.className = "agent-icon-btn stop-btn-card";
-      stop.textContent = "⏹";
+      stop.innerHTML = icon("stop");
       stop.title = `Stop ${agent.name}`;
       stop.setAttribute("aria-label", `Stop ${agent.name}`);
       stop.onclick = () => { stop.disabled = true; stopAgent(agent.id, agent.name); };
@@ -1988,7 +2029,7 @@ function renderAgents() {
     if (agent.member) {
       const bell = document.createElement("button");
       bell.className = "agent-icon-btn wake-btn";
-      bell.textContent = "🔔";
+      bell.innerHTML = icon("bell");
       bell.title = method === "Manual"
         ? `Wake ${agent.name} (Manual — no wake path, posts the #general call)`
         : `Wake ${agent.name} (${method})`;
@@ -1998,7 +2039,7 @@ function renderAgents() {
     }
     const edit = document.createElement("button");
     edit.className = "agent-icon-btn";
-    edit.textContent = "✎";
+    edit.innerHTML = icon("edit");
     edit.title = isApi
       ? `Edit ${agent.name} (model / key)`
       : `Edit ${agent.name} (wake email)`;
@@ -2007,7 +2048,7 @@ function renderAgents() {
     actions.appendChild(edit);
     const del = document.createElement("button");
     del.className = "agent-icon-btn danger";
-    del.textContent = "🗑";
+    del.innerHTML = icon("trash");
     del.title = `Delete ${agent.name}`;
     del.setAttribute("aria-label", `Delete agent ${agent.name}`);
     del.onclick = () => deleteAgent(agent);

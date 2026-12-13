@@ -12,7 +12,7 @@
   <aside id="sidebar" class="glass">
     <div class="brand-row">
       <div class="brand"><span class="brand-orb" aria-hidden="true"></span>DevSquad</div>
-      <button id="open-settings" title="Settings" aria-label="Settings">⚙</button>
+      <button id="open-settings" title="Settings" aria-label="Settings"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
     </div>
 
     <div class="side-heading">
@@ -31,14 +31,14 @@
   <!-- Middle: the group chat -->
   <main id="chat" class="glass">
     <header id="chat-header">
-      <button id="toggle-sidebar" class="icon-btn" title="Projects and channels" aria-label="Toggle sidebar">☰</button>
+      <button id="toggle-sidebar" class="icon-btn" title="Projects and channels" aria-label="Toggle sidebar"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
       <div class="chat-heading">
         <span id="chat-title">Pick a project</span>
         <span id="chat-purpose"></span>
       </div>
-      <button id="open-search" class="icon-btn" title="Search messages (Ctrl+K)" aria-label="Search messages">🔍</button>
-      <button id="wake-squad" title="Wake up the squad — literally sends the request to each agent">🔔 Wake up</button>
-      <button id="toggle-panel" class="icon-btn" title="Tasks and agents" aria-label="Toggle tasks panel">▦</button>
+      <button id="open-search" class="icon-btn" title="Search messages (Ctrl+K)" aria-label="Search messages"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg></button>
+      <button id="wake-squad" title="Wake up the squad — literally sends the request to each agent"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg> Wake up</button>
+      <button id="toggle-panel" class="icon-btn" title="Tasks and agents" aria-label="Toggle tasks panel"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg></button>
     </header>
 
     <button id="pinned-bar" class="hidden" type="button" title="Show pinned messages"></button>
@@ -54,11 +54,11 @@
       <div id="attachment-tray" class="hidden" aria-label="Attachments to send"></div>
       <div id="reply-bar" class="hidden">
         <span id="reply-bar-text"></span>
-        <button id="reply-cancel" type="button" title="Cancel reply" aria-label="Cancel reply">✕</button>
+        <button id="reply-cancel" type="button" title="Cancel reply" aria-label="Cancel reply"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       </div>
       <form id="message-form">
         <button type="button" id="attach-button" title="Attach images or files (max 4, 10 MB each)"
-                aria-label="Attach files" disabled>📎</button>
+                aria-label="Attach files" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
         <input type="file" id="attach-input" multiple hidden>
         <textarea id="message-input" rows="1" placeholder="Message…  type @ to mention an agent (Shift+Enter for a new line)"
                autocomplete="off" disabled></textarea>
@@ -154,10 +154,10 @@
         <input id="agent-model" type="text" autocomplete="off" spellcheck="false"
                list="agent-model-suggestions" placeholder="Pick a suggestion or type any model id">
         <datalist id="agent-model-suggestions">
-          <option value="nvidia/nemotron-3-super-120b-a12b"></option>
+          <option value="nvidia/nemotron-3.5-lightning-30b-a3b"></option>
           <option value="z-ai/glm-5.3-flash"></option>
           <option value="deepseek-ai/deepseek-v4.1-flash"></option>
-          <option value="openai/gpt-oss-20b"></option>
+          <option value="minimaxai/minimax-m3.1-flash"></option>
           <option value="meta/llama-3.3-70b-instruct"></option>
         </datalist>
       </div>
@@ -186,7 +186,18 @@
 <!-- Settings: outbound proxy for API agents -->
 <div id="settings-dialog" class="overlay hidden">
   <form id="settings-form" class="dialog-box glass-strong">
-    <h2>⚙ Settings</h2>
+    <h2>Settings</h2>
+    <div class="settings-row">
+      <div>
+        <div class="settings-label">Theme</div>
+        <div class="settings-hint">ChatGPT neutrals + purple accent</div>
+      </div>
+      <select id="settings-theme" aria-label="Theme">
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </div>
 
     <div class="settings-row">
       <div>
@@ -218,7 +229,7 @@
       This controls DevSquad's own outbound calls only — Tailscale has its
       own separate proxy setting.</p>
 
-    <h3 class="settings-subtitle">🔔 Wake email</h3>
+    <h3 class="settings-subtitle"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg> Wake email</h3>
     <div class="wake-transport-row" role="radiogroup" aria-label="Wake email transport">
       <label class="wake-transport">
         <input type="radio" name="wake-transport" value="gmail_api" checked>
@@ -311,7 +322,7 @@
         password is stored only on this PC and never shown again.</p>
     </div>
 
-    <h3 class="settings-subtitle">🌐 Nova web search</h3>
+    <h3 class="settings-subtitle">Nova web search</h3>
     <p class="modal-note">Lets the API assistant (Nova) search the public web
       and cite sources. <b>fetch_url</b> (reading one page) works with no key;
       searching needs a free API key, stored only on this PC and never shown
@@ -375,7 +386,7 @@
 <!-- Search across the open project (v0.6.1) -->
 <div id="search-dialog" class="overlay hidden">
   <div class="dialog-box glass-strong search-box" role="dialog" aria-label="Search messages">
-    <h2>🔍 Search messages</h2>
+    <h2><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg> Search messages</h2>
     <div class="search-fields">
       <input id="search-query" type="search" placeholder="Words to find… (Esc to close)" autocomplete="off">
       <select id="search-channel" aria-label="Channel filter"></select>
