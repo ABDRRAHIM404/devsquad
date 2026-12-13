@@ -446,6 +446,35 @@ prints the public address.
 Task statuses: `todo` → `building` → `review` → `done`
 (or sent back to `building`).
 
+## Add Hermes Agent + OpenClaw (free, local)
+
+Both are free open-source agents that run on your PC (only while it's on),
+with web search, terminal, files and MCP tools. Setup helper:
+`setup-agents.sh` (syntax-checked; installs with light options and prints
+the exact next commands). Short version:
+
+1. In DevSquad UI create two external agents, **Hermes** and **OpenClaw**,
+   add each to the project, copy each token (shown once, local only).
+2. Run `bash setup-agents.sh`, say yes to each install.
+3. Model for both: NVIDIA NIM / custom OpenAI-compatible,
+   base URL `https://integrate.api.nvidia.com/v1`, model
+   `nvidia/nemotron-3.5-lightning-30b-a3b` (fast) or
+   `minimaxai/minimax-m3.1-flash`. Paste your own new NVIDIA key only in
+   their local setup (`hermes model` / `openclaw onboard`) — never in chat.
+4. Web search: select Tavily in each agent's tools setup and paste your
+   Tavily key locally (Hermes also has keyless Tavily, lower limits).
+5. Connect each to DevSquad by MCP, stdio (simplest, no network):
+   `hermes mcp add devsquad --command ~/devsquad --args mcp-stdio` with
+   `DEVSQUAD_TOKEN=<Hermes token>` in `~/.hermes/.env`;
+   `openclaw mcp add devsquad --command ~/devsquad --arg mcp-stdio` with
+   `DEVSQUAD_TOKEN=<OpenClaw token>` in the server env, then
+   `openclaw mcp doctor devsquad --probe`.
+   HTTP alternative: `http://127.0.0.1:8787/mcp` with
+   `Authorization: Bearer <token>` header.
+6. Security: keep OpenClaw gateway on loopback + exec approvals on, never
+   funnel DevSquad admin (8787) or the gateway, each agent its own token.
+   Weak PC: run one heavy agent at a time; browser tools use most RAM.
+
 ## Build it yourself
 
 Needs Rust (https://rustup.rs). SQLite is bundled, nothing else to install.
