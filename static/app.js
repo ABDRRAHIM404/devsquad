@@ -249,7 +249,7 @@ function computeUnread() {
   let changed = false;
   if (readStateFirstRun) {
     for (const channel of state.channels) {
-      if (channel.name === "rules") continue; // badge prompts reading it
+      if (channel.name === "rules" || channel.name === "roles") continue; // badge prompts reading them
       seen[channel.id] = {
         id: channel.latest_message_id || 0,
         count: channel.message_count || 0,
@@ -784,9 +784,12 @@ function renderChannels() {
     seen.add(channel.id);
     const unread = state.unreadByChannel[channel.id] || 0;
     const isRules = channel.name === "rules";
+    const isRoles = channel.name === "roles";
     const html = (isRules
         ? `<span class="hash rules-icon" aria-hidden="true">📜</span>`
-        : `<span class="hash">#</span>`)
+        : isRoles
+          ? `<span class="hash rules-icon" aria-hidden="true">👥</span>`
+          : `<span class="hash">#</span>`)
       + `<span class="row-name">${escapeHtml(channel.name)}</span>`
       + unreadBadgeHtml(unread);
     let button = existing.get(channel.id);
@@ -800,7 +803,7 @@ function renderChannels() {
       + (unread > 0 ? ` — ${unread} unread` : "");
     button.className = (channel.id === state.channelId ? "active" : "")
       + (unread > 0 ? " unread" : "")
-      + (isRules ? " rules-channel" : "");
+      + ((isRules || isRoles) ? " rules-channel" : "");
     list.appendChild(button); // moves into order, keeps node identity
   }
   for (const [id, button] of existing) if (!seen.has(id)) button.remove();

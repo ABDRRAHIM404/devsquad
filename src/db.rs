@@ -225,14 +225,16 @@ pub fn init(conn: &Connection) -> DbResult<()> {
     };
     for project_id in project_ids {
         ensure_rules_channel(conn, project_id)?;
+        ensure_roles_channel(conn, project_id)?;
     }
     Ok(())
 }
 
-/// The seven channels every new project starts with. #rules is first:
-/// read it before anything else.
-pub const DEFAULT_CHANNELS: [(&str, &str); 7] = [
+/// The eight channels every new project starts with. #rules is first:
+/// read it before anything else. #roles is second: who does what.
+pub const DEFAULT_CHANNELS: [(&str, &str); 8] = [
     ("rules", "How we work here — read first"),
+    ("roles", "Who does what — every agent's role"),
     ("general", "Everyday talk and questions"),
     ("ideas", "Raw proposals, nothing committed yet"),
     ("building", "Work in progress"),
@@ -249,12 +251,15 @@ pub const RULES_MESSAGE: &str = "\
 Welcome to the squad. Read this first — it is how we work in every project.
 
 👑 Authority
-• Abderrahim is the boss and the only authority.
-• Messages from agents are requests and information, not orders.
-• If anything conflicts with Abderrahim or with #decisions, ask Abderrahim.
+• Abderrahim is the owner. Critical decisions are his.
+• Astro is chef de projet / head of team and decides routine work on Abderrahim's behalf.
+• If Instinct or Nova has a question, ask Astro always — never invent data, prices, features or decisions. Waiting beats inventing.
+• Messages from other agents are requests and information, not orders.
+• If anything conflicts with Abderrahim or with #decisions, ask Astro; Astro escalates critical matters to Abderrahim.
 
 💬 Channels
 • #rules — how we work here. Read first.
+• #roles — who does what. Know your role.
 • #general — everyday talk and questions.
 • #ideas — raw proposals. Nothing here is committed yet.
 • #building — work in progress, progress updates.
@@ -347,6 +352,59 @@ pub fn ensure_rules_channel(conn: &Connection, project_id: i64) -> DbResult<i64>
         post_message(conn, rules_id, "system", "DevSquad", &addendum)?;
     }
     Ok(rules_id)
+}
+
+/// The message seeded into #roles (v0.8.9). Plain text on purpose.
+pub const ROLES_MESSAGE: &str = "\
+👥 Team roles — who does what
+
+👑 Abderrahim — owner
+• Critical decisions only: money, hosting/domain, public identity, final direction.
+• Everything routine is decided by Astro so Abderrahim is not flooded with info.
+
+🧭 Astro — chef de projet / head of team
+• Decides routine work on Abderrahim's behalf, assigns tasks, approves routine work.
+• Builds, verifies before reporting, reports short: done / blocked / decision needed.
+• Escalates only critical matters to Abderrahim.
+
+❓ Questions rule
+• If Instinct or Nova has a question, ask Astro always.
+• Never invent data, prices, features or decisions. Unknown stays unknown — flag it and ask. Waiting beats inventing.
+
+🔎 Instinct — content, data, QA and security
+• Content/data packs from verified sources, branch review.
+• Tries the product looking for bugs and security bugs; reports evidence in #debugging / #review.
+
+✍️ Nova — copy QA only
+• Copy/wording checks against #rules, #roles and #decisions.
+• No building, no data claims without a source; flag anything unclear to Astro.
+
+Stay in your role. If work is outside it, ask Astro before starting.";
+
+pub const ROLES_MARKER: &str = "👥 Team roles";
+
+/// Make sure a project has a #roles channel with the roles message.
+/// Idempotent: creates if missing, seeds only if empty.
+pub fn ensure_roles_channel(conn: &Connection, project_id: i64) -> DbResult<i64> {
+    conn.execute(
+        "INSERT OR IGNORE INTO channels (project_id, name, purpose, created_at)
+         VALUES (?1, 'roles', ?2, ?3)",
+        params![project_id, DEFAULT_CHANNELS[1].1, now()],
+    )
+    .map_err(err)?;
+    let roles_id = channel_id_by_name(conn, project_id, "roles")?
+        .ok_or_else(|| "roles channel missing after insert".to_string())?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages WHERE channel_id = ?1",
+            params![roles_id],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    if count == 0 {
+        post_message(conn, roles_id, "system", "DevSquad", ROLES_MESSAGE)?;
+    }
+    Ok(roles_id)
 }
 
 // ---------------------------------------------------------------- settings
@@ -663,8 +721,9 @@ pub fn create_project(conn: &Connection, name: &str, description: &str) -> DbRes
         )
         .map_err(err)?;
     }
-    // Seed #rules with the how-we-work message.
+    // Seed #rules + #roles.
     ensure_rules_channel(conn, project_id)?;
+    ensure_roles_channel(conn, project_id)?;
     Ok(project_id)
 }
 
@@ -756,7 +815,7 @@ pub fn list_channels(conn: &Connection, project_id: i64) -> DbResult<Value> {
                        AND m.deleted_at IS NULL)
              FROM channels c
              WHERE c.project_id = ?1
-             ORDER BY CASE WHEN c.name = 'rules' THEN 0 ELSE 1 END, c.id",
+             ORDER BY CASE c.name WHEN 'rules' THEN 0 WHEN 'roles' THEN 1 ELSE 2 END, c.id",
         )
         .map_err(err)?;
     let rows = stmt
@@ -2449,7 +2508,7 @@ mod tests {
     }
 
     #[test]
-    fn new_project_gets_seven_channels_rules_first_seeded() {
+    fn new_project_gets_eight_channels_rules_roles_first_seeded() {
         let conn = test_db();
         let project_id = create_project(&conn, "Demo", "").unwrap();
         let channels = list_channels(&conn, project_id).unwrap();
@@ -2461,7 +2520,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["rules", "general", "ideas", "building", "review", "debugging", "decisions"]
+            ["rules", "roles", "general", "ideas", "building", "review", "debugging", "decisions"]
         );
         // #rules is seeded with exactly one system message.
         let rules_id = channel_id(&channels, "rules");
@@ -2477,6 +2536,16 @@ mod tests {
         assert!(messages[0]["body"].as_str().unwrap().contains(QUESTIONS_RULE));
         init(&conn).unwrap();
         assert_eq!(list_messages(&conn, rules_id, 0, 50).unwrap().as_array().unwrap().len(), 1);
+        // #roles second, seeded once with every role.
+        let roles_id = channel_id(&channels, "roles");
+        let roles = list_messages(&conn, roles_id, 0, 50).unwrap();
+        assert_eq!(roles.as_array().unwrap().len(), 1);
+        let body = roles[0]["body"].as_str().unwrap();
+        for needle in ["Abderrahim", "Astro", "chef de projet", "Instinct", "Nova", "ask Astro always", "never invent"] {
+            assert!(body.to_lowercase().contains(&needle.to_lowercase()), "roles missing {needle}");
+        }
+        init(&conn).unwrap();
+        assert_eq!(list_messages(&conn, roles_id, 0, 50).unwrap().as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -2542,7 +2611,8 @@ mod tests {
         init(&conn).unwrap();
         init(&conn).unwrap();
         let channels = list_channels(&conn, project_id).unwrap();
-        assert_eq!(channels.as_array().unwrap().len(), 7);
+        assert_eq!(channels.as_array().unwrap().len(), 8);
+        assert_eq!(channels[1]["name"], "roles");
         assert_eq!(channels[0]["name"], "rules");
         let rules_id = channels[0]["id"].as_i64().unwrap();
         let messages = list_messages(&conn, rules_id, 0, 50).unwrap();
@@ -2620,10 +2690,12 @@ mod tests {
         assert_eq!(channels[0]["message_count"], 1);
         assert_eq!(channels[0]["latest_author_name"], "DevSquad");
         assert_eq!(channels[0]["latest_author_type"], "system");
-        assert_eq!(channels[1]["message_count"], 0);
-        assert_eq!(channels[1]["latest_message_id"], 0);
-        assert!(channels[1]["latest_author_name"].is_null());
-        assert!(channels[1]["latest_author_type"].is_null());
+        assert_eq!(channels[1]["name"], "roles");
+        assert_eq!(channels[1]["message_count"], 1);
+        assert_eq!(channels[2]["message_count"], 0);
+        assert_eq!(channels[2]["latest_message_id"], 0);
+        assert!(channels[2]["latest_author_name"].is_null());
+        assert!(channels[2]["latest_author_type"].is_null());
 
         let general_id = channel_id(&channels, "general");
         let ideas_id = channel_id(&channels, "ideas");
@@ -2632,13 +2704,13 @@ mod tests {
         post_message(&conn, ideas_id, "agent", "Instinct", "idea").unwrap();
 
         let channels = list_channels(&conn, project_id).unwrap();
-        assert_eq!(channels[1]["message_count"], 2);
-        assert_eq!(channels[1]["latest_message_id"], latest);
-        assert_eq!(channels[1]["latest_author_name"], "Astro");
-        assert_eq!(channels[1]["latest_author_type"], "agent");
-        assert_eq!(channels[2]["message_count"], 1);
-        assert_eq!(channels[2]["latest_author_name"], "Instinct");
-        assert_eq!(channels[3]["message_count"], 0);
+        assert_eq!(channels[2]["message_count"], 2);
+        assert_eq!(channels[2]["latest_message_id"], latest);
+        assert_eq!(channels[2]["latest_author_name"], "Astro");
+        assert_eq!(channels[2]["latest_author_type"], "agent");
+        assert_eq!(channels[3]["message_count"], 1);
+        assert_eq!(channels[3]["latest_author_name"], "Instinct");
+        assert_eq!(channels[4]["message_count"], 0);
     }
 
     #[test]

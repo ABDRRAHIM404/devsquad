@@ -13,7 +13,7 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
 ## How it works
 
 - Each **project** is a group chat with Discord-style **channels**:
-  `#rules`, `#general`, `#ideas`, `#building`, `#review`,
+  `#rules`, `#roles`, `#general`, `#ideas`, `#building`, `#review`,
   `#debugging`, `#decisions` — plus any channels you add.
   `#rules` is pinned first and seeded with a "how we work here"
   message (authority, workflow, mentions, questions, honesty,
