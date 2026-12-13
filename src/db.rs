@@ -519,6 +519,49 @@ pub fn disconnect_gmail(conn: &Connection) -> DbResult<crate::wake::GmailConfig>
     get_gmail_config(conn)
 }
 
+/// Saved Nova web-search config (v0.7.0). Keys live only in this
+/// local settings table; the UI only ever sees has-key flags.
+pub fn get_web_search_config(conn: &Connection) -> DbResult<crate::web::WebSearchConfig> {
+    let defaults = crate::web::WebSearchConfig::default();
+    Ok(crate::web::WebSearchConfig {
+        provider: get_setting(conn, "web_search_provider")?
+            .and_then(|v| crate::web::WebSearchProvider::parse(&v).ok())
+            .unwrap_or(defaults.provider),
+        tavily_key: get_setting(conn, "web_search_tavily_key")?.unwrap_or_default(),
+        brave_key: get_setting(conn, "web_search_brave_key")?.unwrap_or_default(),
+        ..defaults
+    })
+}
+
+/// Validate then save web-search config. A blank key keeps the
+/// stored one for that provider (the dialog never receives keys
+/// back); `clear_provider_key` explicitly forgets the selected
+/// provider's key.
+pub fn save_web_search_config(
+    conn: &Connection,
+    config: crate::web::WebSearchConfig,
+    clear_provider_key: bool,
+) -> DbResult<crate::web::WebSearchConfig> {
+    let mut config = config.validated()?;
+    let saved = get_web_search_config(conn)?;
+    if config.tavily_key.is_empty() {
+        config.tavily_key = saved.tavily_key;
+    }
+    if config.brave_key.is_empty() {
+        config.brave_key = saved.brave_key;
+    }
+    if clear_provider_key {
+        match config.provider {
+            crate::web::WebSearchProvider::Tavily => config.tavily_key.clear(),
+            crate::web::WebSearchProvider::Brave => config.brave_key.clear(),
+        }
+    }
+    set_setting(conn, "web_search_provider", config.provider.as_str())?;
+    set_setting(conn, "web_search_tavily_key", &config.tavily_key)?;
+    set_setting(conn, "web_search_brave_key", &config.brave_key)?;
+    Ok(config)
+}
+
 /// Short-lived OAuth CSRF state, stored server-side only.
 pub fn save_gmail_oauth_state(conn: &Connection, state: &str, admin_port: u16) -> DbResult<()> {
     set_setting(conn, "gmail_oauth_state", state)?;

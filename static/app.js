@@ -351,6 +351,43 @@ function smtpValues() {
   };
 }
 
+function webSearchProvider() {
+  return document.querySelector('input[name="web-search-provider"]:checked')?.value || "tavily";
+}
+
+let savedWebSearch = {};
+function webSearchValues(clearKey = false) {
+  return {
+    provider: webSearchProvider(),
+    api_key: $("settings-web-key").value.trim(),
+    clear_key: clearKey,
+  };
+}
+
+function syncWebSearchFields() {
+  const provider = webSearchProvider();
+  const tavily = provider === "tavily";
+  $("settings-web-tavily-steps").classList.toggle("hidden", !tavily);
+  $("settings-web-brave-steps").classList.toggle("hidden", tavily);
+  const hasKey = tavily ? savedWebSearch.has_tavily_key : savedWebSearch.has_brave_key;
+  $("settings-web-key").placeholder = hasKey
+    ? "Saved key — leave blank to keep it"
+    : tavily ? "tvly-…" : "Brave API key";
+  const status = $("settings-web-status");
+  status.classList.toggle("connected", !!hasKey);
+  status.textContent = hasKey
+    ? `✅ ${tavily ? "Tavily" : "Brave"} key saved — Nova can search the web`
+    : "No key saved — Nova can read pages but not search";
+  $("settings-web-clear").classList.toggle("hidden", !hasKey);
+}
+
+function showWebResult(text, ok) {
+  const box = $("settings-web-result");
+  box.textContent = text;
+  box.classList.remove("hidden");
+  box.classList.toggle("bad", !ok);
+}
+
 function showSmtpResult(text, ok) {
   const box = $("settings-smtp-result");
   box.textContent = text;
@@ -408,21 +445,32 @@ function fillSettings(settings) {
   $("settings-smtp-password").placeholder = smtp.has_password
     ? "Saved app password — leave blank to keep it"
     : "16-letter app password";
+  savedWebSearch = settings.web_search || {};
+  for (const radio of document.querySelectorAll('input[name="web-search-provider"]')) {
+    radio.checked = radio.value === (savedWebSearch.provider || "tavily");
+  }
+  $("settings-web-key").value = "";
+  syncWebSearchFields();
 }
 
 function closeSettings() {
   $("settings-dialog").classList.add("hidden");
   $("settings-smtp-password").value = ""; // never keep secrets in the DOM
   $("settings-gmail-client-secret").value = "";
+  $("settings-web-key").value = "";
 }
 
 for (const radio of document.querySelectorAll('input[name="wake-transport"]')) {
   radio.onchange = syncWakeTransportFields;
 }
+for (const radio of document.querySelectorAll('input[name="web-search-provider"]')) {
+  radio.onchange = syncWebSearchFields;
+}
 
 $("open-settings").onclick = async () => {
   $("settings-test-result").classList.add("hidden");
   $("settings-smtp-result").classList.add("hidden");
+  $("settings-web-result").classList.add("hidden");
   try {
     fillSettings(await api("/api/settings"));
   } catch (error) {
@@ -524,6 +572,42 @@ $("settings-smtp-test").onclick = async () => {
   }
 };
 
+$("settings-web-test").onclick = async () => {
+  const button = $("settings-web-test");
+  button.disabled = true;
+  showWebResult("Searching… (uses 1 free credit)", true);
+  try {
+    const result = await api("/api/settings/web-search/test", {
+      method: "POST",
+      body: JSON.stringify({ web_search: webSearchValues(), proxy: settingsValues() }),
+    });
+    showWebResult(result.message, result.ok);
+  } catch (error) {
+    showWebResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
+$("settings-web-clear").onclick = async () => {
+  const button = $("settings-web-clear");
+  button.disabled = true;
+  try {
+    fillSettings(await api("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        proxy: settingsValues(),
+        web_search: webSearchValues(true),
+      }),
+    }));
+    showWebResult("Saved key forgotten. Nova can still read pages with fetch_url.", true);
+  } catch (error) {
+    showWebResult(`❌ ${error.message}`, false);
+  } finally {
+    button.disabled = false;
+  }
+};
+
 $("settings-form").onsubmit = async (event) => {
   event.preventDefault();
   const button = $("settings-save");
@@ -536,6 +620,7 @@ $("settings-form").onsubmit = async (event) => {
         wake_transport: wakeTransport(),
         gmail: gmailValues(),
         smtp: smtpValues(),
+        web_search: webSearchValues(),
       }),
     });
     closeSettings();

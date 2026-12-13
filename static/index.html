@@ -311,6 +311,48 @@
         password is stored only on this PC and never shown again.</p>
     </div>
 
+    <h3 class="settings-subtitle">🌐 Nova web search</h3>
+    <p class="modal-note">Lets the API assistant (Nova) search the public web
+      and cite sources. <b>fetch_url</b> (reading one page) works with no key;
+      searching needs a free API key, stored only on this PC and never shown
+      again. Never paste the key in chat — only here.</p>
+    <div class="wake-transport-row" role="radiogroup" aria-label="Web search provider">
+      <label class="wake-transport">
+        <input type="radio" name="web-search-provider" value="tavily" checked>
+        <span><b>Tavily</b><small>Recommended — free, no card (~1,000 searches/month)</small></span>
+      </label>
+      <label class="wake-transport">
+        <input type="radio" name="web-search-provider" value="brave">
+        <span><b>Brave</b><small>Free monthly credit, but a card is required to activate</small></span>
+      </label>
+    </div>
+    <div id="settings-web-tavily-steps">
+      <ol class="settings-steps">
+        <li>Open <b>app.tavily.com</b> and create a free account (no card).</li>
+        <li>On the dashboard, copy your API key (starts with <b>tvly-</b>).</li>
+        <li>Paste it below, press <b>Test web search</b>, then <b>Save</b>.</li>
+      </ol>
+    </div>
+    <div id="settings-web-brave-steps" class="hidden">
+      <ol class="settings-steps">
+        <li>Open <b>brave.com/search/api</b> → API dashboard, create an account.</li>
+        <li>Activate the <b>Search</b> plan (card required; set prepaid to $0
+          to stay on the free monthly credit).</li>
+        <li>API Keys → <b>Add API Key</b>, copy it, paste below, test, save.</li>
+      </ol>
+    </div>
+    <div class="modal-field">
+      <label for="settings-web-key">Web search API key</label>
+      <input id="settings-web-key" type="password" autocomplete="off" spellcheck="false"
+             placeholder="tvly-…">
+    </div>
+    <div id="settings-web-status" class="settings-status">No key saved — Nova can read pages but not search</div>
+    <div class="settings-inline-actions">
+      <button type="button" id="settings-web-test">Test web search</button>
+      <button type="button" id="settings-web-clear" class="hidden">Forget saved key</button>
+    </div>
+    <div id="settings-web-result" class="settings-result hidden" role="status"></div>
+
     <div class="modal-field">
       <label for="settings-smtp-test-to">Send a test email to</label>
       <input id="settings-smtp-test-to" type="email" placeholder="astro-abderrahim@muse.ai"

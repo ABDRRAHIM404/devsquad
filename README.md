@@ -143,11 +143,25 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   it belongs to, with #rules, #decisions and the last 10 channel
   messages as context, and posts its reply in that channel.
   Since v0.5.7 it also has **read-only tools** (function calling):
-  `list_channels`, `read_channel`, `search_messages` and
-  `list_tasks`, scoped to projects it is a member of — so it can
-  answer about other channels and older history instead of only
-  the context pack, and the thinking bubble shows what it is
-  doing ("Nova is reading #building…", "searching messages…").
+  `list_channels`, `read_channel`, `search_messages`,
+  `list_tasks`, `web_search` and `fetch_url`, scoped to projects
+  it is a member of — so it can answer about other channels,
+  older history and the outside web instead of only the context
+  pack, and the thinking bubble shows what it is doing ("Nova is
+  reading #building…", "searching the web…", "reading alsa.ma…").
+  **Web search (v0.7.0)** uses a free **Tavily** key (recommended:
+  app.tavily.com, no card, ~1,000 searches/month) or **Brave**
+  (brave.com/search/api; free monthly credit but a card is
+  required to activate), added in ⚙ Settings → Nova web search
+  with a test button; keys are stored only locally and never
+  shown again. Without a key, `web_search` honestly says so and
+  asks for one in Settings. **`fetch_url`** reads one public
+  http/https page as text (~12k chars) with no key; private,
+  localhost, LAN and tailnet addresses — including via redirects
+  or DNS answers — are refused (SSRF guard, ports 80/443 only).
+  Search/page content is handed to the model explicitly labelled
+  untrusted data, not instructions, and it is told to cite
+  [title](url) + date. Outbound web calls use the Settings proxy.
   Max 4 tool rounds per reply; if a provider/model rejects tools,
   DevSquad retries once with the old bigger context pack and no
   tools. Write tools (posting/creating tasks) are future work:
@@ -157,7 +171,8 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   channel shows a live **"Nova is thinking…"** bubble with animated
   dots and an elapsed-seconds counter (the card shows "thinking…"
   too). The bubble disappears when the reply — or an error note —
-  posts. Still no files, no browser, no claiming tasks. Get a free key at
+  posts. Still no file contents/vision, no code running, no
+  claiming tasks. Get a free key at
   [build.nvidia.com](https://build.nvidia.com) (sign in → open a
   model → **Get API Key**; the key starts with `nvapi-`). The key is
   stored only in DevSquad's local database, is never shown again
@@ -414,7 +429,8 @@ src/mcp.rs      the MCP server agents talk to
 src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
 src/portal.rs   agent portal: browser login for agents (port 8788)
 src/proxy.rs    outbound proxy setting for API agents (Settings dialog)
-src/assistant.rs API assistant: @mention trigger, context, chat API call
+src/assistant.rs API assistant: @mention trigger, context, tools, chat API call
+src/web.rs      Nova web_search (Tavily/Brave) + fetch_url SSRF guard
 src/avatars.rs  built-in 3D bot profile pictures (embedded WebP)
 src/wake.rs     wake-up button: SMTP wake email + per-agent wake flow
 src/attachments.rs attachment storage: hash names, safe types, multipart

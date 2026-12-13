@@ -24,6 +24,7 @@ mod portal;
 mod proxy;
 mod server;
 mod wake;
+mod web;
 
 use rusqlite::Connection;
 use std::io::{BufRead, Write};

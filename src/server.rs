@@ -181,7 +181,11 @@ fn parse_id(segment: &str) -> Option<i64> {
 /// Settings as the admin UI sees them: proxy config + effective
 /// proxy URL, and wake-email SMTP config with the app password
 /// masked out (has_password only, never the value).
-fn settings_json(config: &proxy::ProxyConfig, email: &wake::WakeEmailConfig) -> Value {
+fn settings_json(
+    config: &proxy::ProxyConfig,
+    email: &wake::WakeEmailConfig,
+    web_search: &crate::web::WebSearchConfig,
+) -> Value {
     let mut gmail = email.gmail.to_json();
     gmail["redirect_uri"] = json!(wake::gmail_redirect_uri(admin_port()));
     json!({
@@ -190,6 +194,7 @@ fn settings_json(config: &proxy::ProxyConfig, email: &wake::WakeEmailConfig) -> 
         "wake_transport": email.transport.as_str(),
         "gmail": gmail,
         "smtp": email.smtp.to_json(),
+        "web_search": web_search.to_json(),
     })
 }
 
@@ -216,6 +221,37 @@ fn gmail_config_from_body(
         connected_email: fallback.connected_email.clone(),
         endpoints: fallback.endpoints.clone(),
     })
+}
+
+/// Read web-search config from a request body
+/// (`{"web_search": {"provider":…, "api_key":…, "clear_key":…}}`).
+/// Blank key means "keep stored for that provider"; keys are never
+/// returned to the browser.
+fn web_search_config_from_body(
+    body: &Value,
+    fallback: &crate::web::WebSearchConfig,
+) -> Result<(crate::web::WebSearchConfig, bool), String> {
+    let source = body.get("web_search").unwrap_or(body);
+    let provider = match source.get("provider") {
+        Some(Value::String(value)) => crate::web::WebSearchProvider::parse(value)?,
+        Some(_) => return Err("web_search provider must be text".into()),
+        None => fallback.provider.clone(),
+    };
+    let key = match source.get("api_key") {
+        Some(Value::String(value)) => value.trim().to_string(),
+        Some(_) => return Err("web_search api_key must be text".into()),
+        None => String::new(),
+    };
+    let clear_key = matches!(source.get("clear_key"), Some(Value::Bool(true)));
+    let mut config = fallback.clone();
+    config.provider = provider;
+    if !key.is_empty() {
+        match config.provider {
+            crate::web::WebSearchProvider::Tavily => config.tavily_key = key,
+            crate::web::WebSearchProvider::Brave => config.brave_key = key,
+        }
+    }
+    Ok((config, clear_key))
 }
 
 fn query_params(query: &str) -> std::collections::HashMap<String, String> {
@@ -477,6 +513,62 @@ fn route(
     }
 
 
+    // Web-search test (admin only): one real search with typed or
+    // saved key/provider/proxy. Runs before the request-wide DB
+    // lock; the key is never echoed back. Uses 1 provider credit.
+    if matches!(method, Method::Post) && segments == ["api", "settings", "web-search", "test"] {
+        let (web_config, proxy) = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            let saved = match db::get_web_search_config(&conn) {
+                Ok(config) => config,
+                Err(e) => return json_err(500, &e),
+            };
+            let (mut config, _) = match web_search_config_from_body(body, &saved) {
+                Ok(pair) => pair,
+                Err(e) => return json_err(400, &e),
+            };
+            // Blank typed key = use saved key for that provider.
+            if config.active_key().is_empty() {
+                match config.provider {
+                    crate::web::WebSearchProvider::Tavily => config.tavily_key = saved.tavily_key,
+                    crate::web::WebSearchProvider::Brave => config.brave_key = saved.brave_key,
+                }
+            }
+            let config = match config.validated() {
+                Ok(config) => config,
+                Err(e) => return json_err(400, &e),
+            };
+            let saved_proxy = db::get_proxy_config(&conn).unwrap_or_default();
+            let proxy = proxy_config_from_body(body, &saved_proxy).unwrap_or(saved_proxy);
+            (config, proxy)
+        };
+        if !web_config.is_configured() {
+            return json_ok(json!({
+                "ok": false,
+                "message": format!(
+                    "❌ No {} API key yet — paste a free key above first",
+                    web_config.provider.label()
+                ),
+            }));
+        }
+        return match crate::web::web_search(
+            &web_config, &proxy, "Agadir Morocco", 1,
+        ) {
+            Ok(hits) => json_ok(json!({
+                "ok": true,
+                "message": format!(
+                    "✅ {} works — Nova can search the web ({} result for the test)",
+                    web_config.provider.label(),
+                    hits.len()
+                ),
+            })),
+            Err(e) => json_ok(json!({ "ok": false, "message": format!("❌ {e}") })),
+        };
+    }
+
     // Wake-email test (admin only): send a real test mail through
     // the selected transport. Typed proxy values win so testing
     // before saving works; Gmail uses the saved connection (OAuth
@@ -635,7 +727,8 @@ fn route(
                     Err(e) => return json_err(500, &e),
                 };
                 let proxy = db::get_proxy_config(&conn).unwrap_or_default();
-                json_ok(settings_json(&proxy, &email))
+                let web_search = db::get_web_search_config(&conn).unwrap_or_default();
+                json_ok(settings_json(&proxy, &email, &web_search))
             }
             Err(e) => json_err(500, &e),
         };
@@ -1159,9 +1252,15 @@ fn route(
         // has no settings routes (404) and MCP has no settings tool.
         // First setting: the outbound proxy future API agents use.
         (Method::Get, ["api", "settings"]) => {
-            match (db::get_proxy_config(&conn), db::get_wake_email_config(&conn)) {
-                (Ok(config), Ok(email)) => json_ok(settings_json(&config, &email)),
-                (Err(e), _) | (_, Err(e)) => json_err(500, &e),
+            match (
+                db::get_proxy_config(&conn),
+                db::get_wake_email_config(&conn),
+                db::get_web_search_config(&conn),
+            ) {
+                (Ok(config), Ok(email), Ok(web_search)) => {
+                    json_ok(settings_json(&config, &email, &web_search))
+                }
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => json_err(500, &e),
             }
         }
         (Method::Put, ["api", "settings"]) | (Method::Patch, ["api", "settings"]) => {
@@ -1214,9 +1313,24 @@ fn route(
                     return json_err(400, &e);
                 }
             }
-            match db::get_wake_email_config(&conn) {
-                Ok(email) => json_ok(settings_json(&config, &email)),
-                Err(e) => json_err(500, &e),
+            if body.get("web_search").is_some() {
+                let saved_web = match db::get_web_search_config(&conn) {
+                    Ok(config) => config,
+                    Err(e) => return json_err(500, &e),
+                };
+                let (typed, clear_key) = match web_search_config_from_body(body, &saved_web) {
+                    Ok(pair) => pair,
+                    Err(e) => return json_err(400, &e),
+                };
+                if let Err(e) = db::save_web_search_config(&conn, typed, clear_key) {
+                    return json_err(400, &e);
+                }
+            }
+            match (db::get_wake_email_config(&conn), db::get_web_search_config(&conn)) {
+                (Ok(email), Ok(web_search)) => {
+                    json_ok(settings_json(&config, &email, &web_search))
+                }
+                (Err(e), _) | (_, Err(e)) => json_err(500, &e),
             }
         }
 
