@@ -48,6 +48,14 @@ const TOOLS_CONTEXT_MESSAGES: i64 = 10;
 const MAX_TOOL_ROUNDS: usize = 4;
 /// Total wall-clock budget for one reply incl. tool rounds.
 const TOTAL_BUDGET: Duration = Duration::from_secs(170);
+/// Output budget per call. Reasoning models (GLM) spend this on
+/// hidden reasoning_content BEFORE visible content: at 1024 a
+/// big-context/tool turn could burn it all thinking and return
+/// empty content with finish_reason "length" (Nova's intermittent
+/// "answer I could not read", 2026-12-13). 4096 leaves headroom;
+/// empty replies retry once at RETRY_MAX_TOKENS.
+const MAX_TOKENS: u32 = 4096;
+const RETRY_MAX_TOKENS: u32 = 8192;
 
 // ------------------------------------------------------------ mentions
 
@@ -182,11 +190,11 @@ pub fn build_messages_mode(
     let (project_name, project_description) = db::get_project(conn, project_id)?
         .unwrap_or_else(|| ("project".to_string(), String::new()));
 
-    let rules = truncate(&channel_text(conn, project_id, "rules", 10), 7000);
+    let rules = truncate(&channel_text(conn, project_id, "rules", 10), 5000);
     let roles = truncate(&channel_text(conn, project_id, "roles", 10), 4000);
     let plan = truncate(&channel_text(conn, project_id, "plan", 10), 7000);
     let progress = truncate(&channel_text(conn, project_id, "progress", 20), 4000);
-    let decisions = truncate(&channel_text(conn, project_id, "decisions", 20), 7000);
+    let decisions = truncate(&channel_text(conn, project_id, "decisions", 20), 4000);
 
     let mut tasks_text = String::new();
     if let Ok(tasks) = db::list_tasks(conn, project_id) {
@@ -307,6 +315,10 @@ pub enum ApiError {
     Proxy,
     Network,
     BadResponse,
+    /// Provider returned an error object (HTTP error body, 200
+    /// JSON with "error", or mid-stream SSE error). Carries the
+    /// provider's own message, sanitised/truncated, never the key.
+    Provider(String),
     /// Provider rejected the tools payload (400/422 on first call):
     /// caller retries once without tools using the old context pack.
     ToolsRejected,
@@ -343,6 +355,9 @@ impl ApiError {
                 "could not reach the API (network) — is the PC online?".into()
             }
             ApiError::BadResponse => "the API sent an answer I could not read".into(),
+            ApiError::Provider(message) => {
+                format!("the API answered with an error: {message}")
+            }
             ApiError::ToolsRejected => "the model does not accept tools".into(),
         }
     }
@@ -365,13 +380,30 @@ fn http_agent(proxy: &ProxyConfig, timeout: Duration) -> Result<ureq::Agent, Api
 
 fn map_ureq_error(error: ureq::Error, proxy_enabled: bool) -> ApiError {
     match error {
-        ureq::Error::Status(code, _) => match code {
-            401 | 403 => ApiError::Auth,
-            404 => ApiError::ModelNotFound,
-            410 => ApiError::ModelRetired,
-            429 => ApiError::RateLimit,
-            other => ApiError::Http(other),
-        },
+        ureq::Error::Status(code, response) => {
+            // Read the provider's own error message instead of
+            // swallowing it into a generic failure. 400/422 stay
+            // Http(code): callers use them to detect stream/tools
+            // rejection and fall back.
+            let body = response.into_string().unwrap_or_default();
+            let provider = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| provider_error_message(&value));
+            if let Some(message) = &provider {
+                eprintln!("assistant: provider HTTP {code}: {message}");
+            }
+            match code {
+                401 | 403 => ApiError::Auth,
+                404 => ApiError::ModelNotFound,
+                410 => ApiError::ModelRetired,
+                429 => ApiError::RateLimit,
+                400 | 422 => ApiError::Http(code),
+                other => match provider {
+                    Some(message) => ApiError::Provider(format!("HTTP {other}: {message}")),
+                    None => ApiError::Http(other),
+                },
+            }
+        }
         ureq::Error::Transport(transport) => {
             let message = transport.to_string().to_lowercase();
             if message.contains("timed out") || message.contains("timeout") {
@@ -388,6 +420,55 @@ fn map_ureq_error(error: ureq::Error, proxy_enabled: bool) -> ApiError {
     }
 }
 
+/// Provider error message from an error JSON shape:
+/// {"error":"..."} or {"error":{"message":"..."}} (also
+/// detail/title variants). Sanitised: single line, capped.
+fn provider_error_message(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    let raw = error
+        .as_str()
+        .or_else(|| error["message"].as_str())
+        .or_else(|| error["detail"].as_str())
+        .or_else(|| error["title"].as_str())?;
+    let clean: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let clean = clean.trim();
+    if clean.is_empty() { None } else { Some(truncate(clean, 300)) }
+}
+
+/// Visible text from a content field: plain string, or array of
+/// parts ({"type":"text","text":"..."} / {"content":"..."}).
+fn content_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    if let Some(parts) = content.as_array() {
+        let mut out = String::new();
+        for part in parts {
+            if let Some(text) = part.as_str()
+                .or_else(|| part["text"].as_str())
+                .or_else(|| part["content"].as_str())
+            {
+                out.push_str(text);
+            }
+        }
+        return out;
+    }
+    String::new()
+}
+
+/// (finish_reason, reasoning_chars) of a non-streamed reply, for
+/// empty-content diagnosis/retry. Reasoning is never shown.
+fn reply_shape(value: &Value) -> (Option<String>, usize) {
+    let choice = &value["choices"][0];
+    let finish = choice["finish_reason"].as_str().map(str::to_string);
+    let reasoning = choice["message"]["reasoning_content"]
+        .as_str()
+        .or_else(|| choice["message"]["reasoning"].as_str())
+        .map(|text| text.chars().count())
+        .unwrap_or(0);
+    (finish, reasoning)
+}
+
 /// One raw chat-completions request. Returns the parsed JSON.
 fn chat_request(
     base_url: &str,
@@ -398,13 +479,27 @@ fn chat_request(
     proxy: &ProxyConfig,
     timeout: Duration,
 ) -> Result<Value, ApiError> {
+    chat_request_tokens(base_url, model, key, messages, tools, proxy, timeout, MAX_TOKENS)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_request_tokens(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    messages: &[Value],
+    tools: Option<&Value>,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+    max_tokens: u32,
+) -> Result<Value, ApiError> {
     let agent = http_agent(proxy, timeout)?;
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = json!({
         "model": model,
         "messages": messages,
         "temperature": 0.7,
-        "max_tokens": 1024,
+        "max_tokens": max_tokens,
     });
     if let Some(tools) = tools {
         payload["tools"] = tools.clone();
@@ -415,13 +510,16 @@ fn chat_request(
         .set("Authorization", &format!("Bearer {}", key.trim()))
         .send_json(payload)
         .map_err(|e| map_ureq_error(e, proxy.enabled))?;
-    response.into_json().map_err(|_| ApiError::BadResponse)
+    let value: Value = response.into_json().map_err(|_| ApiError::BadResponse)?;
+    if let Some(message) = provider_error_message(&value) {
+        eprintln!("assistant: provider error in 200 response: {message}");
+        return Err(ApiError::Provider(message));
+    }
+    Ok(value)
 }
 
 fn reply_text(value: &Value) -> String {
-    value["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("")
+    content_text(&value["choices"][0]["message"]["content"])
         .trim()
         .to_string()
 }
@@ -436,7 +534,23 @@ pub fn chat_completion(
 ) -> Result<String, ApiError> {
     let value = chat_request(base_url, model, key, messages, None, proxy, CALL_TIMEOUT)?;
     let content = reply_text(&value);
+    if !content.is_empty() {
+        return Ok(truncate(&content, 8000));
+    }
+    // Empty visible content: reasoning models can spend the whole
+    // budget thinking (finish_reason "length", reasoning_content
+    // present, content ""). Retry once with a bigger budget.
+    let (finish, reasoning) = reply_shape(&value);
+    eprintln!(
+        "assistant: empty reply (finish={finish:?}, reasoning_chars={reasoning}); retrying max_tokens={RETRY_MAX_TOKENS}"
+    );
+    let value = chat_request_tokens(
+        base_url, model, key, messages, None, proxy, CALL_TIMEOUT, RETRY_MAX_TOKENS,
+    )?;
+    let content = reply_text(&value);
     if content.is_empty() {
+        let (finish, reasoning) = reply_shape(&value);
+        eprintln!("assistant: still empty after retry (finish={finish:?}, reasoning_chars={reasoning})");
         return Err(ApiError::BadResponse);
     }
     Ok(truncate(&content, 8000))
@@ -455,6 +569,109 @@ pub fn chat_completion(
 struct StreamOutcome {
     content: String,
     tool_calls: Vec<Value>,
+    finish_reason: Option<String>,
+    reasoning_chars: usize,
+}
+
+/// Accumulates one SSE stream. Tolerant by design: reasoning
+/// deltas counted (never shown), array content parts, keep-alive
+/// and comment lines ignored, mid-stream error objects surfaced.
+#[derive(Default)]
+struct StreamState {
+    content: String,
+    calls: Vec<(String, String, String)>,
+    saw_tool_call: bool,
+    finish_reason: Option<String>,
+    reasoning_chars: usize,
+}
+
+impl StreamState {
+    /// Feed one SSE line. Ok(true) = [DONE] seen.
+    fn line(&mut self, line: &str, on_partial: &mut dyn FnMut(&str)) -> Result<bool, ApiError> {
+        let line = line.trim_end();
+        let Some(data) = line.strip_prefix("data:") else { return Ok(false) };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return Ok(true);
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data) else { return Ok(false) };
+        if let Some(message) = provider_error_message(&value) {
+            eprintln!("assistant: provider error mid-stream: {message}");
+            return Err(ApiError::Provider(message));
+        }
+        let choice = &value["choices"][0];
+        if let Some(finish) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(finish.to_string());
+        }
+        // Some providers send the full message in the last chunk
+        // instead of deltas.
+        let delta = if choice["delta"].is_object() {
+            &choice["delta"]
+        } else {
+            &choice["message"]
+        };
+        if let Some(reasoning) = delta["reasoning_content"]
+            .as_str()
+            .or_else(|| delta["reasoning"].as_str())
+        {
+            self.reasoning_chars += reasoning.chars().count();
+        }
+        let text = content_text(&delta["content"]);
+        if !text.is_empty() {
+            self.content.push_str(&text);
+            if !self.saw_tool_call {
+                on_partial(&self.content);
+            }
+        }
+        if let Some(fragments) = delta["tool_calls"].as_array() {
+            for fragment in fragments {
+                if !self.saw_tool_call {
+                    self.saw_tool_call = true;
+                    if !self.content.is_empty() {
+                        on_partial("");
+                    }
+                }
+                let index = fragment["index"].as_u64().unwrap_or(0) as usize;
+                while self.calls.len() <= index {
+                    self.calls.push((String::new(), String::new(), String::new()));
+                }
+                let call = &mut self.calls[index];
+                if let Some(id) = fragment["id"].as_str() {
+                    if !id.is_empty() { call.0 = id.to_string(); }
+                }
+                if let Some(name) = fragment["function"]["name"].as_str() {
+                    call.1.push_str(name);
+                }
+                // Arguments usually stream as string fragments; a
+                // whole-object form is serialised instead of lost.
+                match &fragment["function"]["arguments"] {
+                    Value::String(args) => call.2.push_str(args),
+                    Value::Null => {}
+                    other => call.2.push_str(&other.to_string()),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn outcome(self) -> StreamOutcome {
+        let tool_calls = self.calls
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(index, (id, name, arguments))| json!({
+                "id": if id.is_empty() { format!("call_{index}") } else { id },
+                "type": "function",
+                "function": { "name": name, "arguments": arguments },
+            }))
+            .collect();
+        StreamOutcome {
+            content: self.content.trim().to_string(),
+            tool_calls,
+            finish_reason: self.finish_reason,
+            reasoning_chars: self.reasoning_chars,
+        }
+    }
 }
 
 /// One streaming chat-completions request. `on_partial` receives
@@ -479,7 +696,7 @@ fn chat_request_stream_inner(
         "model": model,
         "messages": messages,
         "temperature": 0.7,
-        "max_tokens": 1024,
+        "max_tokens": MAX_TOKENS,
         "stream": true,
     });
     if let Some(tools) = tools {
@@ -499,24 +716,24 @@ fn chat_request_stream_inner(
     if content_type.contains("application/json") {
         // Provider ignored stream=true and answered plain JSON.
         let value: Value = response.into_json().map_err(|_| ApiError::BadResponse)?;
+        if let Some(message) = provider_error_message(&value) {
+            return Err(ApiError::Provider(message));
+        }
         let message = &value["choices"][0]["message"];
         let content = reply_text(&value);
         if !content.is_empty() {
             on_partial(&content);
         }
+        let (finish_reason, reasoning_chars) = reply_shape(&value);
         return Ok(StreamOutcome {
             content,
             tool_calls: message["tool_calls"].as_array().cloned().unwrap_or_default(),
+            finish_reason,
+            reasoning_chars,
         });
     }
     let mut reader = response.into_reader();
-    let mut content = String::new();
-    // index -> (id, name, arguments)
-    let mut calls: Vec<(String, String, String)> = Vec::new();
-    let mut saw_tool_call = false;
-    // Chunked reads with a short socket timeout: a silent provider
-    // must not trap us — ⏹ Stop (and the deadline) are checked on
-    // every wake-up. Dropping `reader` closes the connection.
+    let mut state = StreamState::default();
     let deadline = Instant::now() + timeout;
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -540,7 +757,7 @@ fn chat_request_stream_inner(
                 continue;
             }
             Err(_) => {
-                return Err(if content.trim().is_empty() {
+                return Err(if state.content.trim().is_empty() {
                     ApiError::Network
                 } else {
                     ApiError::BadResponse
@@ -550,64 +767,27 @@ fn chat_request_stream_inner(
         while let Some(newline) = pending.iter().position(|b| *b == b'\n') {
             let raw: Vec<u8> = pending.drain(..=newline).collect();
             let line = String::from_utf8_lossy(&raw);
-            let line = line.trim_end();
-            let Some(data) = line.strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data == "[DONE]" {
-            stream_done = true;
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
-        let delta = &value["choices"][0]["delta"];
-        if let Some(text) = delta["content"].as_str() {
-            if !text.is_empty() {
-                content.push_str(text);
-                if !saw_tool_call {
-                    on_partial(&content);
-                }
+            if state.line(&line, on_partial)? {
+                stream_done = true;
             }
         }
-        if let Some(fragments) = delta["tool_calls"].as_array() {
-            for fragment in fragments {
-                if !saw_tool_call {
-                    saw_tool_call = true;
-                    // Pre-tool chatter is not the answer; clear it.
-                    if !content.is_empty() {
-                        on_partial("");
-                    }
-                }
-                let index = fragment["index"].as_u64().unwrap_or(0) as usize;
-                while calls.len() <= index {
-                    calls.push((String::new(), String::new(), String::new()));
-                }
-                let call = &mut calls[index];
-                if let Some(id) = fragment["id"].as_str() {
-                    if !id.is_empty() { call.0 = id.to_string(); }
-                }
-                if let Some(name) = fragment["function"]["name"].as_str() {
-                    call.1.push_str(name);
-                }
-                if let Some(args) = fragment["function"]["arguments"].as_str() {
-                    call.2.push_str(args);
-                }
-            }
-        }
-        }
+    }
+    // Flush a final line that arrived without a trailing newline.
+    if !pending.is_empty() {
+        let line = String::from_utf8_lossy(&pending).to_string();
+        let _ = state.line(&line, on_partial)?;
     }
     if is_cancelled(cancel) {
         return Err(ApiError::Cancelled);
     }
-    let tool_calls = calls
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (_, name, _))| !name.is_empty())
-        .map(|(index, (id, name, arguments))| json!({
-            "id": if id.is_empty() { format!("call_{index}") } else { id },
-            "type": "function",
-            "function": { "name": name, "arguments": arguments },
-        }))
-        .collect();
-    Ok(StreamOutcome { content: content.trim().to_string(), tool_calls })
+    let outcome = state.outcome();
+    if outcome.content.is_empty() && outcome.tool_calls.is_empty() {
+        eprintln!(
+            "assistant: empty streamed reply (finish={:?}, reasoning_chars={})",
+            outcome.finish_reason, outcome.reasoning_chars
+        );
+    }
+    Ok(outcome)
 }
 
 /// Streaming request with prompt ⏹ Stop. The request runs on a
@@ -697,7 +877,18 @@ fn chat_completion_streaming(
 ) -> Result<String, ApiError> {
     match chat_request_stream(base_url, model, key, messages, None, proxy, CALL_TIMEOUT, cancel, on_partial) {
         Ok(outcome) if !outcome.content.is_empty() => Ok(truncate(&outcome.content, 8000)),
-        Ok(_) => Err(ApiError::BadResponse),
+        Ok(_) | Err(ApiError::BadResponse) => {
+            // Empty/unreadable stream (e.g. reasoning ate the
+            // budget): one plain retry; chat_completion itself
+            // retries empty replies with a bigger budget.
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
+            on_partial("");
+            let text = chat_completion(base_url, model, key, messages, proxy)?;
+            on_partial(&text);
+            Ok(text)
+        }
         Err(error @ (ApiError::Http(400) | ApiError::Http(422))) => {
             eprintln!("assistant: provider rejected streaming, falling back ({error:?})");
             if is_cancelled(cancel) {
@@ -1191,18 +1382,43 @@ fn chat_with_tools(
                 if !content.is_empty() {
                     on_partial(&content);
                 }
+                let (finish_reason, reasoning_chars) = reply_shape(&value);
                 StreamOutcome {
                     content,
                     tool_calls: message["tool_calls"].as_array().cloned().unwrap_or_default(),
+                    finish_reason,
+                    reasoning_chars,
                 }
             }
             Err(error) => return Err(error),
         };
         if outcome.tool_calls.is_empty() || !with_tools {
-            if outcome.content.is_empty() {
+            if !outcome.content.is_empty() {
+                return Ok(truncate(&outcome.content, 8000));
+            }
+            // Empty visible reply, no tool executed this round:
+            // safe to retry once non-streamed with a bigger budget
+            // (reasoning models can think through the whole cap).
+            eprintln!(
+                "assistant: empty tool-round reply (finish={:?}, reasoning_chars={}); retrying max_tokens={RETRY_MAX_TOKENS}",
+                outcome.finish_reason, outcome.reasoning_chars
+            );
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
+            on_partial("");
+            let value = chat_request_tokens(
+                &agent.base_url, &agent.model, &agent.key,
+                &conversation, None, proxy, timeout, RETRY_MAX_TOKENS,
+            )?;
+            let content = reply_text(&value);
+            if content.is_empty() {
+                let (finish, reasoning) = reply_shape(&value);
+                eprintln!("assistant: still empty after retry (finish={finish:?}, reasoning_chars={reasoning})");
                 return Err(ApiError::BadResponse);
             }
-            return Ok(truncate(&outcome.content, 8000));
+            on_partial(&content);
+            return Ok(truncate(&content, 8000));
         }
         // Echo the assistant turn (with tool_calls) then one tool
         // result per call, as the OpenAI protocol expects.
@@ -2461,6 +2677,89 @@ mod tests {
         let conn = shared.lock().unwrap();
         let presence = db::list_presence(&conn, None, Some(general_id)).unwrap();
         assert_eq!(presence.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reasoning_only_stream_is_empty_with_shape_not_content() {
+        // GLM-style: hidden reasoning deltas, finish "length",
+        // no visible content. Reasoning must never be shown.
+        let mut state = StreamState::default();
+        let mut partials: Vec<String> = Vec::new();
+        for line in [
+            r#"data: {"choices":[{"delta":{"reasoning_content":"thinking hard"}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":""},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ] {
+            state.line(line, &mut |t| partials.push(t.to_string())).unwrap();
+        }
+        let outcome = state.outcome();
+        assert!(outcome.content.is_empty());
+        assert_eq!(outcome.finish_reason.as_deref(), Some("length"));
+        assert!(outcome.reasoning_chars > 0);
+        assert!(partials.is_empty(), "reasoning leaked: {partials:?}");
+    }
+
+    #[test]
+    fn array_content_and_message_chunk_and_keepalive_parse() {
+        let mut state = StreamState::default();
+        let mut sink = |_: &str| {};
+        state.line(": keep-alive", &mut sink).unwrap();
+        state.line(r#"data: {"choices":[{"delta":{"content":[{"type":"text","text":"Hel"},{"type":"text","text":"lo"}]}}]}"#, &mut sink).unwrap();
+        // Final chunk carrying full message instead of delta.
+        state.line(r#"data: {"choices":[{"message":{"content":" world"},"finish_reason":"stop"}]}"#, &mut sink).unwrap();
+        let outcome = state.outcome();
+        assert_eq!(outcome.content, "Hello world");
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(reply_text(&json!({"choices":[{"message":{"content":[{"text":"A"},{"content":"B"}]}}]})), "AB");
+    }
+
+    #[test]
+    fn provider_error_shapes_surface_real_message() {
+        assert_eq!(provider_error_message(&json!({"error":"tools not supported"})).as_deref(),
+                   Some("tools not supported"));
+        assert_eq!(provider_error_message(&json!({"error":{"message":"context length exceeded"}})).as_deref(),
+                   Some("context length exceeded"));
+        assert!(provider_error_message(&json!({"choices":[]})).is_none());
+        // Mid-stream error object becomes Provider, not BadResponse.
+        let mut state = StreamState::default();
+        let error = state.line(
+            r#"data: {"error":{"message":"rate limit exceeded, retry later"}}"#,
+            &mut |_| {},
+        ).unwrap_err();
+        assert!(matches!(error, ApiError::Provider(ref m) if m.contains("rate limit")), "{error:?}");
+        assert!(error.describe().contains("rate limit"));
+    }
+
+    #[test]
+    fn empty_reasoning_reply_retries_with_bigger_budget() {
+        // First answer: reasoning only, finish length, empty
+        // content (the Nova failure). Retry must ask for more
+        // tokens and return the real answer.
+        let (base, rx) = mock_api_sequence(vec![
+            (200, r#"{"choices":[{"message":{"content":"","reasoning_content":"long hidden thinking"},"finish_reason":"length"}]}"#.to_string()),
+            (200, r#"{"choices":[{"message":{"content":"Recovered answer."},"finish_reason":"stop"}]}"#.to_string()),
+        ]);
+        let text = chat_completion(
+            &base, "mock-model", "nvapi-x1234",
+            &[json!({"role": "user", "content": "hi"})],
+            &ProxyConfig::default(),
+        ).unwrap();
+        assert_eq!(text, "Recovered answer.");
+        let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains("\"max_tokens\":4096"), "{}", requests[0]);
+        assert!(requests[1].contains("\"max_tokens\":8192"), "{}", requests[1]);
+    }
+
+    #[test]
+    fn http_error_body_message_is_surfaced() {
+        let (base, _rx) = mock_api(500, r#"{"error":{"message":"model overloaded"}}"#);
+        let error = chat_completion(
+            &base, "mock-model", "nvapi-x1234",
+            &[json!({"role": "user", "content": "hi"})],
+            &ProxyConfig::default(),
+        ).unwrap_err();
+        assert!(matches!(error, ApiError::Provider(ref m) if m.contains("HTTP 500") && m.contains("overloaded")), "{error:?}");
     }
 
     #[test]
