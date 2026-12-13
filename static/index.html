@@ -44,7 +44,7 @@
     <button id="pinned-bar" class="hidden" type="button" title="Show pinned messages"></button>
 
     <div id="messages-wrap">
-      <div id="messages" class="scroll-area"></div>
+      <div id="messages" class="scroll-area" role="log" aria-live="polite" aria-label="Messages"></div>
       <button id="new-messages-pill" class="hidden" type="button">↓ New messages</button>
     </div>
 
@@ -85,7 +85,7 @@
 
 <!-- Generic glass modal used instead of browser prompt() -->
 <div id="modal" class="overlay hidden">
-  <form id="modal-form" class="dialog-box glass-strong">
+  <form id="modal-form" class="dialog-box glass-strong" role="dialog" aria-modal="true" aria-label="Dialog">
     <h2 id="modal-title"></h2>
     <div id="modal-fields"></div>
     <div class="dialog-actions">
@@ -97,7 +97,7 @@
 
 <!-- Token dialog: shown once when an agent is created -->
 <div id="token-dialog" class="overlay hidden">
-  <div class="dialog-box glass-strong">
+  <div class="dialog-box glass-strong" role="dialog" aria-modal="true" aria-label="Agent created">
     <h2>Agent created</h2>
     <p>Copy this token now. It is shown only once.<br>
        Give it to the agent so it can connect to DevSquad.</p>
@@ -111,7 +111,7 @@
 
 <!-- New / edit agent: external (token) or API assistant (NVIDIA etc.) -->
 <div id="agent-dialog" class="overlay hidden">
-  <form id="agent-form" class="dialog-box glass-strong">
+  <form id="agent-form" class="dialog-box glass-strong" role="dialog" aria-modal="true" aria-label="Agent">
     <h2 id="agent-dialog-title">New agent</h2>
 
     <div class="agent-kind-row" role="radiogroup" aria-label="Agent type">
@@ -185,7 +185,7 @@
 
 <!-- Settings: outbound proxy for API agents -->
 <div id="settings-dialog" class="overlay hidden">
-  <form id="settings-form" class="dialog-box glass-strong">
+  <form id="settings-form" class="dialog-box glass-strong" role="dialog" aria-modal="true" aria-label="Settings">
     <h2>Settings</h2>
     <div class="settings-row">
       <div>
@@ -385,7 +385,7 @@
 
 <!-- Search across the open project (v0.6.1) -->
 <div id="search-dialog" class="overlay hidden">
-  <div class="dialog-box glass-strong search-box" role="dialog" aria-label="Search messages">
+  <div class="dialog-box glass-strong search-box" role="dialog" aria-modal="true" aria-label="Search messages">
     <h2><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg> Search messages</h2>
     <div class="search-fields">
       <input id="search-query" type="search" placeholder="Words to find… (Esc to close)" autocomplete="off">
@@ -401,7 +401,7 @@
 
 <!-- Pinned messages of the open channel (v0.6.1) -->
 <div id="pinned-dialog" class="overlay hidden">
-  <div class="dialog-box glass-strong search-box" role="dialog" aria-label="Pinned messages">
+  <div class="dialog-box glass-strong search-box" role="dialog" aria-modal="true" aria-label="Pinned messages">
     <h2>📌 Pinned messages</h2>
     <div id="pinned-list" class="scroll-area"></div>
     <div class="dialog-actions">

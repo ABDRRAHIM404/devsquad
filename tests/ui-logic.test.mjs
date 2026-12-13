@@ -106,3 +106,13 @@ test("optimisation assets (v0.8.2)", () => {
   assert.ok(source.includes("data-channel-id") || source.includes("dataset.channelId"));
   assert.ok(source.includes("pollTick % 3"));
 });
+
+test("a11y/mobile assets (v0.8.3)", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  assert.ok((html.match(/aria-modal="true"/g) || []).length >= 6);
+  assert.ok(html.includes('aria-live="polite"'));
+  assert.ok(source.includes("dialogA11y"));
+  assert.ok(css.includes("env(safe-area-inset-bottom)"));
+  assert.ok(css.includes("min-height:40px"));
+});

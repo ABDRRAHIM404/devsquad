@@ -123,7 +123,9 @@ function avatarHtml(name, authorType, clickable) {
   const img = picture
     ? `<img class="avatar-img" src="${picture}" alt="${escapeAttr(name)} avatar" loading="lazy" onerror="this.remove()">`
     : "";
-  return `<div${attrs} style="background:${profile.gradient}"><span>${initial}</span>${img}</div>`;
+  const tag = clickable ? "button" : "div";
+  const type = clickable ? ` type="button" aria-label="Mention @${escapeAttr(name)}"` : "";
+  return `<${tag}${type}${attrs} style="background:${profile.gradient}"><span>${initial}</span>${img}</${tag}>`;
 }
 
 // ------------------------------------------------------------------ helpers
@@ -1050,9 +1052,9 @@ function messageNode(message, animate) {
     ${avatarHtml(message.author_name, message.author_type, clickable)}
     <div class="bubble-wrap">
       <div class="meta">
-        <span class="author${clickable ? " clickable" : ""}" style="color:${profile.text}"
-          ${clickable ? `data-mention="${escapeAttr(message.author_name)}" title="Mention @${escapeAttr(message.author_name)}"` : ""}
-        >${escapeHtml(message.author_name)}</span>
+        ${clickable
+          ? `<button type="button" class="author clickable" style="color:${profile.text}" data-mention="${escapeAttr(message.author_name)}" title="Mention @${escapeAttr(message.author_name)}" aria-label="Mention @${escapeAttr(message.author_name)}">${escapeHtml(message.author_name)}</button>`
+          : `<span class="author" style="color:${profile.text}">${escapeHtml(message.author_name)}</span>`}
         <span class="time">${formatTime(message.created_at)}</span>${edited}${pinnedMark}
       </div>
       <div class="bubble">${quote}<div class="message-body">${bodyHtml}</div>${attachmentsHtml(message)}${reactionsHtml(message)}</div>
@@ -1669,9 +1671,9 @@ function renderPresence() {
       ${avatarHtml(row.agent_name, "agent", true)}
       <div class="bubble-wrap">
         <div class="meta">
-          <span class="author clickable" style="color:${profile.text}"
+          <button type="button" class="author clickable" style="color:${profile.text}"
             data-mention="${escapeAttr(row.agent_name)}"
-            title="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</span>
+            title="Mention @${escapeAttr(row.agent_name)}" aria-label="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</button>
           <span class="time presence-elapsed" data-started-at="${row.started_at}">${presenceElapsedText(row.started_at)}</span>
           ${row.agent_kind === "api" ? `<button type="button" class="stop-btn" data-stop-agent="${row.agent_id}" title="Stop ${escapeAttr(row.agent_name)}" aria-label="Stop ${escapeAttr(row.agent_name)}">${icon("stop")} Stop</button>` : ""}
         </div>
@@ -2669,5 +2671,65 @@ $("selection-copy").onclick = async () => {
   // Coming back to the tab: refresh now; the open channel reads.
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) poll();
+  });
+})();
+
+// ------------------------------------------------- a11y/mobile (v0.8.3)
+// Dialog focus trap: watch overlays, focus first control on open,
+// trap Tab inside, return focus to the opener on close.
+(function dialogA11y() {
+  let lastFocused = null;
+  const focusables = (box) => [...box.querySelectorAll(
+    'button:not([disabled]), input:not([disabled]), select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
+    .filter((el) => el.offsetParent !== null);
+  const observer = new MutationObserver((mutations) => {
+    for (const mutation of mutations) {
+      const overlay = mutation.target;
+      if (!overlay.classList?.contains("overlay")) continue;
+      if (!overlay.classList.contains("hidden")) {
+        lastFocused = document.activeElement;
+        const box = overlay.querySelector(".dialog-box");
+        const first = box && focusables(box)[0];
+        if (first) setTimeout(() => first.focus(), 30);
+      } else if (lastFocused?.focus) {
+        lastFocused.focus();
+        lastFocused = null;
+      }
+    }
+  });
+  document.querySelectorAll(".overlay").forEach((overlay) =>
+    observer.observe(overlay, { attributes: true, attributeFilter: ["class"] }));
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    const open = document.querySelector(".overlay:not(.hidden) .dialog-box");
+    if (!open) return;
+    const items = focusables(open);
+    if (items.length === 0) return;
+    const first = items[0], last = items[items.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault(); last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault(); first.focus();
+    }
+  });
+  // Settings sections collapse/expand from their headings.
+  document.querySelectorAll("#settings-form .settings-subtitle").forEach((heading) => {
+    heading.setAttribute("role", "button");
+    heading.setAttribute("tabindex", "0");
+    heading.setAttribute("aria-expanded", "true");
+    const toggle = () => {
+      const expanded = heading.getAttribute("aria-expanded") !== "true";
+      heading.setAttribute("aria-expanded", String(expanded));
+      let node = heading.nextElementSibling;
+      while (node && !node.classList.contains("settings-subtitle")
+          && !node.classList.contains("dialog-actions")) {
+        node.classList.toggle("hidden", !expanded);
+        node = node.nextElementSibling;
+      }
+    };
+    heading.addEventListener("click", toggle);
+    heading.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggle(); }
+    });
   });
 })();

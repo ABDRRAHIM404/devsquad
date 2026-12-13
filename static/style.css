@@ -1575,3 +1575,20 @@ button .icon{pointer-events:none}
 .attach-img{min-width:min(320px,100%);min-height:180px;object-fit:contain;background:var(--surface-2);border-color:var(--border)}
 .attach-chip{background:var(--surface-2);border-color:var(--border);color:var(--text)!important}
 .attach-chip .attach-size{color:var(--text-2)}
+
+/* v0.8.3 a11y/mobile */
+button.author{background:none;border:none;padding:0;font:inherit;cursor:pointer}
+button.avatar{border:none;padding:0;cursor:pointer;font:inherit}
+#composer-wrap{padding-bottom:calc(10px + env(safe-area-inset-bottom))}
+#chat-header{padding-top:env(safe-area-inset-top)}
+.settings-subtitle{cursor:pointer;user-select:none}
+.settings-subtitle::after{content:"▾";float:right;color:var(--text-2)}
+.settings-subtitle[aria-expanded="false"]::after{content:"▸"}
+@media (hover:none), (max-width:640px){
+  .icon-btn,#open-settings,.side-heading button{min-width:40px;min-height:40px}
+  .message-actions button{width:40px;height:40px}
+  #reply-cancel{min-width:40px;min-height:40px}
+  .agent .agent-icon-btn{width:40px;height:40px}
+  #channel-list button,#project-list button{min-height:40px}
+  #wake-squad{min-height:40px}
+}
