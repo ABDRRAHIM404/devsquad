@@ -18,9 +18,9 @@ function extract(name) {
   throw new Error(`unterminated ${name}`);
 }
 const factory = new Function(
-  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n${extract("resolveTheme")}\n${extract("sameDay")}\n${extract("isGrouped")}\n${extract("dateLabel")}\n` +
-  "return { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel };");
-const { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel } = factory();
+  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n${extract("resolveTheme")}\n${extract("sameDay")}\n${extract("isGrouped")}\n${extract("dateLabel")}\n${extract("shouldKeepBottomPin")}\n` +
+  "return { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel, shouldKeepBottomPin };");
+const { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel, shouldKeepBottomPin } = factory();
 
 test("highlight wraps matches and escapes HTML", () => {
   assert.equal(
@@ -136,4 +136,20 @@ test("visual fixes v0.8.5: pill unclipped, send centered, chips readable", () =>
   assert.ok(css.includes(".mention-chip{background:var(--accent-soft);color:var(--accent);"));
   assert.ok(!source.includes('class="mention-chip" style="background:${profile.gradient}"'));
   assert.ok(source.includes('class="mention-chip" style="--chip:${profile.text}"'));
+});
+
+test("channel open pins to latest while layout settles (v0.8.6)", () => {
+  const pin = { channelId: 1, cancelled: false };
+  assert.equal(shouldKeepBottomPin(pin, 1, false), true);
+  assert.equal(shouldKeepBottomPin(pin, 2, false), false); // switched channel
+  assert.equal(shouldKeepBottomPin(pin, 1, true), false); // detached jump window
+  assert.equal(shouldKeepBottomPin({ ...pin, cancelled: true }, 1, false), false); // user scrolled
+  assert.equal(shouldKeepBottomPin(null, 1, false), false);
+  // Force-load (open/switch/back-to-latest) pins; jump does not.
+  assert.ok(source.includes("if (!state.detached) pinToLatest(channelId)"));
+  assert.ok(source.includes("requestAnimationFrame(() => requestAnimationFrame(settle))"));
+  assert.ok(source.includes('messagesBox.addEventListener(eventName'));
+  assert.ok(source.includes("if (bottomPin && !bottomPin.cancelled) return;"));
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  assert.ok(css.includes("#messages.settling .message{content-visibility:visible}"));
 });

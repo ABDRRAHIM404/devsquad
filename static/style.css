@@ -1612,3 +1612,8 @@ button.avatar{border:none;padding:0;cursor:pointer;font:inherit}
 .mention-chip{background:var(--accent-soft);color:var(--accent);
   border:1px solid color-mix(in srgb,var(--chip,var(--accent)) 45%,transparent);
   box-shadow:none;font-weight:600}
+
+/* v0.8.6 channel-open scroll fix: while the bottom pin settles,
+   messages use real heights instead of content-visibility
+   estimates, so scrollHeight is true and latest stays in view. */
+#messages.settling .message{content-visibility:visible}

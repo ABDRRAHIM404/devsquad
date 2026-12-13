@@ -1212,6 +1212,49 @@ function scrollToBottom(smooth) {
   messagesBox.scrollTo({ top: messagesBox.scrollHeight, behavior: smooth ? "smooth" : "auto" });
   if (!state.detached) $("new-messages-pill").classList.add("hidden");
 }
+
+// Channel-open bottom pin (v0.8.6). One scrollToBottom right after
+// render lands mid-history: content-visibility:auto estimates
+// off-screen messages at 72px, so scrollHeight is far too small,
+// and images/fonts/presence bubbles then grow the list further.
+// Pin repeatedly while layout settles instead. Pure decision,
+// unit-tested: keep pinning only for the same channel, while not
+// detached in history, and until the user scrolls away.
+function shouldKeepBottomPin(pin, channelId, detached) {
+  return !!pin && pin.channelId === channelId && !detached && !pin.cancelled;
+}
+let bottomPin = null;
+function pinToLatest(channelId) {
+  const pin = { channelId, cancelled: false };
+  bottomPin = pin;
+  // Real heights while settling, not 72px estimates.
+  messagesBox.classList.add("settling");
+  const settle = () => {
+    if (!shouldKeepBottomPin(pin, state.channelId, state.detached)) return;
+    scrollToBottom(false);
+  };
+  settle();
+  requestAnimationFrame(() => requestAnimationFrame(settle));
+  for (const delay of [80, 350]) setTimeout(settle, delay);
+  if (document.fonts?.ready) document.fonts.ready.then(settle).catch(() => {});
+  for (const img of messagesBox.querySelectorAll("img")) {
+    if (!img.complete) img.addEventListener("load", settle, { once: true });
+  }
+  setTimeout(() => {
+    if (bottomPin === pin) {
+      settle();
+      messagesBox.classList.remove("settling");
+      bottomPin = null;
+    }
+  }, 500);
+}
+// The user taking over cancels the pin: reading history wins.
+for (const eventName of ["wheel", "touchmove"]) {
+  messagesBox.addEventListener(eventName, () => {
+    if (bottomPin) bottomPin.cancelled = true;
+    messagesBox.classList.remove("settling");
+  }, { passive: true });
+}
 messagesBox.addEventListener("scroll", () => {
   if (nearBottom() && !state.detached) {
     $("new-messages-pill").classList.add("hidden");
@@ -1358,6 +1401,10 @@ function renderMessageWindow(page) {
 }
 
 async function loadOlderMessages() {
+  // Never pull history in while the channel-open pin is settling:
+  // the pre-settle scroll position can sit near the top and the
+  // prepend+trim would detach the window from the latest.
+  if (bottomPin && !bottomPin.cancelled) return;
   if (!state.channelId || !state.hasMoreBefore || state.loadingOlder) return;
   if (state.renderedChannelId !== state.channelId || !state.windowOldestId) return;
   const channelId = state.channelId;
@@ -1432,7 +1479,9 @@ async function loadMessages(force = false, ownSend = false) {
       `/api/channels/${channelId}/messages?limit=${MESSAGE_PAGE}`);
     if (channelId !== state.channelId) return; // user switched meanwhile
     renderMessageWindow(page);
-    scrollToBottom(false);
+    // Latest window: pin to the newest message while layout
+    // settles. A detached window (jump target) keeps its place.
+    if (!state.detached) pinToLatest(channelId);
     return;
   }
 
