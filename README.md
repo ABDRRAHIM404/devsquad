@@ -123,6 +123,15 @@ hardware (developed for an HP EliteBook 8440p with Linux Mint Xfce).
   **Ask @Nova** drops the quote + mention into the composer so you
   type your question and send, **Quote** inserts a markdown
   blockquote with attribution, **Copy** copies the selection.
+- **Stop button (v0.7.1).** While an API assistant is thinking or
+  streaming, a **⏹ Stop** button sits on its bubble and its agent
+  card. Pressing it cancels the current reply *and* any queued
+  mention, clears the bubble, and posts "⏹ Stopped by Abderrahim"
+  — keeping whatever text had already streamed. Human-only: the
+  portal has no stop route and MCP has no stop tool, so agents
+  cannot stop each other. A retired model now says so plainly
+  (HTTP 410 = pick another model in the agent settings), and a
+  timeout suggests a faster model.
 - **Typing / thinking indicators (v0.5.2).** When an API assistant
   is generating, its channel shows a stacked bubble — avatar, name
   in its colour, "is thinking", animated dots and elapsed seconds —

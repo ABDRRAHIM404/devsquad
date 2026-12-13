@@ -1211,6 +1211,26 @@ fn route(
             }
         }
 
+        // ⏹ Stop an API agent's current reply + queued mention
+        // (v0.7.1). Human admin only: this route exists solely on
+        // the private admin port — the portal has no such route and
+        // MCP has no such tool, so agents cannot stop each other.
+        (Method::Post, ["api", "agents", agent_id, "stop"]) => {
+            let Some(agent_id) = parse_id(agent_id) else {
+                return json_err(400, "bad agent id");
+            };
+            match db::get_api_agent(&conn, agent_id) {
+                Ok(Some(agent)) => {
+                    let stopped = assistant::cancel_agent(agent_id);
+                    json_ok(json!({
+                        "ok": true, "stopped": stopped, "agent": agent.name,
+                    }))
+                }
+                Ok(None) => json_err(404, "API agent not found"),
+                Err(e) => json_err(500, &e),
+            }
+        }
+
         // Edit an API agent (base URL / model / key; blank key keeps
         // the stored one) and delete any agent. Human admin only:
         // the portal has no such routes and MCP has no such tools.

@@ -29,9 +29,10 @@ use crate::proxy::ProxyConfig;
 use crate::server::SharedDb;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long one API call may take before giving up.
@@ -285,6 +286,10 @@ pub enum ApiError {
     Auth,
     RateLimit,
     ModelNotFound,
+    /// HTTP 410: provider retired this model endpoint for good.
+    ModelRetired,
+    /// Abderrahim pressed ⏹ Stop (v0.7.1).
+    Cancelled,
     Http(u16),
     Timeout,
     Proxy,
@@ -307,8 +312,16 @@ impl ApiError {
             ApiError::ModelNotFound => {
                 "the model was not found — check the model id in the agent settings".into()
             }
+            ApiError::ModelRetired => {
+                "this model was retired by the provider (HTTP 410 Gone) —                  pick another model in my agent settings (✎ on my card),                  e.g. a current free model from build.nvidia.com"
+                    .into()
+            }
+            ApiError::Cancelled => "stopped".into(),
             ApiError::Http(code) => format!("the API answered HTTP {code}"),
-            ApiError::Timeout => "the model took too long to answer (timeout)".into(),
+            ApiError::Timeout => {
+                "the model took too long to answer (timeout) — mention me again,                  or pick a faster model in my agent settings (✎ on my card)"
+                    .into()
+            }
             ApiError::Proxy => {
                 "could not reach the API through the proxy — check ⚙ Settings \
                  (EveryProxy IP/port, or turn the proxy off outside home)"
@@ -321,6 +334,10 @@ impl ApiError {
             ApiError::ToolsRejected => "the model does not accept tools".into(),
         }
     }
+}
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::SeqCst))
 }
 
 fn http_agent(proxy: &ProxyConfig, timeout: Duration) -> Result<ureq::Agent, ApiError> {
@@ -339,6 +356,7 @@ fn map_ureq_error(error: ureq::Error, proxy_enabled: bool) -> ApiError {
         ureq::Error::Status(code, _) => match code {
             401 | 403 => ApiError::Auth,
             404 => ApiError::ModelNotFound,
+            410 => ApiError::ModelRetired,
             429 => ApiError::RateLimit,
             other => ApiError::Http(other),
         },
@@ -421,6 +439,7 @@ pub fn chat_completion(
 // cleared from the partial. Provider rejection of `stream` falls
 // back to a plain request for that round.
 
+#[derive(Debug)]
 struct StreamOutcome {
     content: String,
     tool_calls: Vec<Value>,
@@ -428,7 +447,7 @@ struct StreamOutcome {
 
 /// One streaming chat-completions request. `on_partial` receives
 /// the accumulated visible text as it grows.
-fn chat_request_stream(
+fn chat_request_stream_inner(
     base_url: &str,
     model: &str,
     key: &str,
@@ -436,8 +455,12 @@ fn chat_request_stream(
     tools: Option<&Value>,
     proxy: &ProxyConfig,
     timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
     on_partial: &mut dyn FnMut(&str),
 ) -> Result<StreamOutcome, ApiError> {
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
+    }
     let agent = http_agent(proxy, timeout)?;
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = json!({
@@ -474,23 +497,53 @@ fn chat_request_stream(
             tool_calls: message["tool_calls"].as_array().cloned().unwrap_or_default(),
         });
     }
-    let reader = BufReader::new(response.into_reader());
+    let mut reader = response.into_reader();
     let mut content = String::new();
     // index -> (id, name, arguments)
     let mut calls: Vec<(String, String, String)> = Vec::new();
     let mut saw_tool_call = false;
-    for line in reader.lines() {
-        let line = line.map_err(|_| {
-            if content.trim().is_empty() {
-                ApiError::Network
-            } else {
-                ApiError::BadResponse
+    // Chunked reads with a short socket timeout: a silent provider
+    // must not trap us — ⏹ Stop (and the deadline) are checked on
+    // every wake-up. Dropping `reader` closes the connection.
+    let deadline = Instant::now() + timeout;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut stream_done = false;
+    while !stream_done {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ApiError::Timeout);
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => pending.extend_from_slice(&chunk[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
             }
-        })?;
-        let Some(data) = line.strip_prefix("data:") else { continue };
+            Err(_) => {
+                return Err(if content.trim().is_empty() {
+                    ApiError::Network
+                } else {
+                    ApiError::BadResponse
+                });
+            }
+        }
+        while let Some(newline) = pending.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=newline).collect();
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim_end();
+            let Some(data) = line.strip_prefix("data:") else { continue };
         let data = data.trim();
         if data == "[DONE]" {
-            break;
+            stream_done = true;
+            continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(data) else { continue };
         let delta = &value["choices"][0]["delta"];
@@ -527,6 +580,10 @@ fn chat_request_stream(
                 }
             }
         }
+        }
+    }
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
     }
     let tool_calls = calls
         .into_iter()
@@ -541,6 +598,81 @@ fn chat_request_stream(
     Ok(StreamOutcome { content: content.trim().to_string(), tool_calls })
 }
 
+/// Streaming request with prompt ⏹ Stop. The request runs on a
+/// worker thread feeding partials over a channel; the caller polls
+/// the cancel flag, so Stop returns immediately even while the
+/// provider is still thinking (no headers yet) or silent
+/// mid-stream. The worker checks the same flag between stream
+/// lines and then drops the reader, closing the connection at the
+/// next token. (A short socket read-timeout cannot be used here:
+/// ureq applies it to response headers too, and a slow model may
+/// legitimately take ~25s to send them.)
+fn chat_request_stream(
+    base_url: &str,
+    model: &str,
+    key: &str,
+    messages: &[Value],
+    tools: Option<&Value>,
+    proxy: &ProxyConfig,
+    timeout: Duration,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_partial: &mut dyn FnMut(&str),
+) -> Result<StreamOutcome, ApiError> {
+    let Some(cancel) = cancel else {
+        return chat_request_stream_inner(
+            base_url, model, key, messages, tools, proxy, timeout, None, on_partial,
+        );
+    };
+    if is_cancelled(Some(cancel)) {
+        return Err(ApiError::Cancelled);
+    }
+    enum StreamEvent {
+        Partial(String),
+        Done(Result<StreamOutcome, ApiError>),
+    }
+    let (tx, rx) = channel::<StreamEvent>();
+    let (base_url, model, key) = (base_url.to_string(), model.to_string(), key.to_string());
+    let messages = messages.to_vec();
+    let tools = tools.cloned();
+    let proxy = proxy.clone();
+    let worker_cancel = Arc::clone(cancel);
+    std::thread::spawn(move || {
+        let partial_tx = tx.clone();
+        let mut forward = |text: &str| {
+            let _ = partial_tx.send(StreamEvent::Partial(text.to_string()));
+        };
+        let outcome = chat_request_stream_inner(
+            &base_url, &model, &key, &messages, tools.as_ref(), &proxy, timeout,
+            Some(&worker_cancel), &mut forward,
+        );
+        let _ = tx.send(StreamEvent::Done(outcome));
+    });
+    let deadline = Instant::now() + timeout + Duration::from_secs(15);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(StreamEvent::Partial(text)) => on_partial(&text),
+            Ok(StreamEvent::Done(outcome)) => {
+                return if is_cancelled(Some(cancel)) {
+                    Err(ApiError::Cancelled)
+                } else {
+                    outcome
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if is_cancelled(Some(cancel)) {
+                    return Err(ApiError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(ApiError::Timeout);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ApiError::Network);
+            }
+        }
+    }
+}
+
 /// Streaming variant of chat_completion (no-tools fallback path).
 fn chat_completion_streaming(
     base_url: &str,
@@ -548,13 +680,17 @@ fn chat_completion_streaming(
     key: &str,
     messages: &[Value],
     proxy: &ProxyConfig,
+    cancel: Option<&Arc<AtomicBool>>,
     on_partial: &mut dyn FnMut(&str),
 ) -> Result<String, ApiError> {
-    match chat_request_stream(base_url, model, key, messages, None, proxy, CALL_TIMEOUT, on_partial) {
+    match chat_request_stream(base_url, model, key, messages, None, proxy, CALL_TIMEOUT, cancel, on_partial) {
         Ok(outcome) if !outcome.content.is_empty() => Ok(truncate(&outcome.content, 8000)),
         Ok(_) => Err(ApiError::BadResponse),
         Err(error @ (ApiError::Http(400) | ApiError::Http(422))) => {
             eprintln!("assistant: provider rejected streaming, falling back ({error:?})");
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
             chat_completion(base_url, model, key, messages, proxy)
         }
         Err(error) => Err(error),
@@ -836,12 +972,16 @@ fn chat_with_tools(
     reply_channel_id: i64,
     messages: &[Value],
     proxy: &ProxyConfig,
+    cancel: Option<&Arc<AtomicBool>>,
     on_partial: &mut dyn FnMut(&str),
 ) -> Result<String, ApiError> {
     let started = Instant::now();
     let tools = tool_definitions();
     let mut conversation: Vec<Value> = messages.to_vec();
     for round in 0..=MAX_TOOL_ROUNDS {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
         let remaining = TOTAL_BUDGET.saturating_sub(started.elapsed());
         if remaining < Duration::from_secs(5) {
             return Err(ApiError::Timeout);
@@ -851,13 +991,16 @@ fn chat_with_tools(
         let timeout = remaining.min(CALL_TIMEOUT);
         let outcome = match chat_request_stream(
             &agent.base_url, &agent.model, &agent.key,
-            &conversation, tools_arg, proxy, timeout, on_partial,
+            &conversation, tools_arg, proxy, timeout, cancel, on_partial,
         ) {
             Ok(outcome) => outcome,
             Err(error @ (ApiError::Http(400) | ApiError::Http(422))) => {
                 // Maybe `stream` was rejected, maybe `tools` were.
                 // One non-streamed retry tells them apart.
                 eprintln!("assistant: stream request rejected ({error:?}), retrying plain");
+                if is_cancelled(cancel) {
+                    return Err(ApiError::Cancelled);
+                }
                 on_partial("");
                 let value = chat_request(
                     &agent.base_url, &agent.model, &agent.key,
@@ -898,6 +1041,9 @@ fn chat_with_tools(
             "tool_calls": outcome.tool_calls,
         }));
         for call in &outcome.tool_calls {
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
             let call_id = call["id"].as_str().unwrap_or("call").to_string();
             let function_name = call["function"]["name"].as_str().unwrap_or("").to_string();
             let raw_args = call["function"]["arguments"].clone();
@@ -971,6 +1117,13 @@ enum Event {
     Finished {
         agent_id: i64,
     },
+    /// ⏹ Stop pressed by Abderrahim (admin UI only): cancel the
+    /// in-flight reply and any queued mention for this agent.
+    /// Replies true when something was actually working/queued.
+    Cancel {
+        agent_id: i64,
+        reply: Sender<bool>,
+    },
 }
 
 static ENGINE: OnceLock<Sender<Event>> = OnceLock::new();
@@ -998,9 +1151,24 @@ pub fn on_message(channel_id: i64, author_type: &str, author_name: &str, body: &
     }
 }
 
+/// ⏹ Stop an API agent's current reply + queued mention.
+/// Human-admin only: called from the admin server route; the
+/// portal has no such route and MCP has no such tool, so agents
+/// cannot stop each other. Returns false when nothing was working.
+pub fn cancel_agent(agent_id: i64) -> bool {
+    let Some(sender) = ENGINE.get() else { return false };
+    let (tx, rx) = channel::<bool>();
+    if sender.send(Event::Cancel { agent_id, reply: tx }).is_err() {
+        return false;
+    }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+}
+
 #[derive(Default)]
 struct AgentState {
     in_flight: bool,
+    /// Cancel flag of the in-flight reply (fresh per launch).
+    cancel: Option<Arc<AtomicBool>>,
     last_started: Option<Instant>,
     /// One queued mention (channel) while a reply is in flight.
     pending_channel: Option<i64>,
@@ -1033,10 +1201,21 @@ fn start(db: SharedDb) -> Sender<Event> {
                         }
                     }
                 }
+                Event::Cancel { agent_id, reply } => {
+                    let state = states.entry(agent_id).or_default();
+                    let was_working = state.in_flight || state.pending_channel.is_some();
+                    if let Some(flag) = &state.cancel {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    // Queued mention is cancelled too: Stop means stop.
+                    state.pending_channel = None;
+                    let _ = reply.send(was_working);
+                }
                 Event::Finished { agent_id } => {
                     let pending = {
                         let state = states.entry(agent_id).or_default();
                         state.in_flight = false;
+                        state.cancel = None;
                         state.pending_channel.take()
                     };
                     if let Some(channel_id) = pending {
@@ -1105,9 +1284,11 @@ fn launch(
     agent: ApiAgent,
     channel_id: i64,
 ) {
+    let cancel = Arc::new(AtomicBool::new(false));
     let wait = {
         let state = states.entry(agent.id).or_default();
         state.in_flight = true;
+        state.cancel = Some(Arc::clone(&cancel));
         let wait = state
             .last_started
             .map(|started| MIN_INTERVAL.saturating_sub(started.elapsed()))
@@ -1125,17 +1306,30 @@ fn launch(
     let db = SharedDb::clone(db);
     let sender = sender.clone();
     std::thread::spawn(move || {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+        // Minimum-interval wait, interruptible by ⏹ Stop.
+        let wait_deadline = Instant::now() + wait;
+        while Instant::now() < wait_deadline && !cancel.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(100));
         }
-        reply(&db, &agent, channel_id);
+        reply(&db, &agent, channel_id, &cancel);
         let _ = sender.send(Event::Finished { agent_id: agent.id });
     });
 }
 
+/// Body posted when Abderrahim presses ⏹ Stop: keep whatever had
+/// already streamed, labelled as stopped.
+fn stopped_body(partial: &str) -> String {
+    let partial = partial.trim();
+    if partial.is_empty() {
+        "⏹ Stopped by Abderrahim.".to_string()
+    } else {
+        format!("{}\n\n⏹ Stopped by Abderrahim.", truncate(partial, 8000))
+    }
+}
+
 /// Build context, call the API (database lock released during the
 /// call), post the reply — or a short error note — as the agent.
-fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
+fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64, cancel: &Arc<AtomicBool>) {
     let prepared = {
         let conn = match db.lock() {
             Ok(conn) => conn,
@@ -1159,9 +1353,16 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
     let (messages, project_id, proxy) = prepared;
     // Streaming partial -> presence row, throttled so token bursts
     // do not hammer SQLite (the UI polls it ~2-3x/second).
+    // Last streamed text, kept so a stopped reply can post what
+    // was already written instead of losing it.
+    let last_partial = Arc::new(Mutex::new(String::new()));
+    let partial_sink = Arc::clone(&last_partial);
     let mut last_partial_write = Instant::now() - Duration::from_secs(1);
     let mut last_partial_len = usize::MAX;
     let mut on_partial = |text: &str| {
+        if let Ok(mut kept) = partial_sink.lock() {
+            *kept = text.to_string();
+        }
         let now = Instant::now();
         if text.len() == last_partial_len
             || (now.duration_since(last_partial_write) < Duration::from_millis(250)
@@ -1177,7 +1378,7 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
     };
     let outcome = match (messages, project_id) {
         (Ok(messages), Some(project_id)) => {
-            match chat_with_tools(db, agent, project_id, channel_id, &messages, &proxy, &mut on_partial) {
+            match chat_with_tools(db, agent, project_id, channel_id, &messages, &proxy, Some(cancel), &mut on_partial) {
                 Err(ApiError::ToolsRejected) => {
                     // Provider/model does not accept tools: one retry
                     // with the old, bigger context pack, no tools.
@@ -1188,7 +1389,7 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
                     match fallback {
                         Some(messages) => chat_completion_streaming(
                             &agent.base_url, &agent.model, &agent.key, &messages, &proxy,
-                            &mut on_partial,
+                            Some(cancel), &mut on_partial,
                         ),
                         None => Err(ApiError::BadResponse),
                     }
@@ -1199,7 +1400,12 @@ fn reply(db: &SharedDb, agent: &ApiAgent, channel_id: i64) {
         _ => Err(ApiError::BadResponse),
     };
     let body = match outcome {
-        Ok(text) => text,
+        Ok(text) if !cancel.load(Ordering::SeqCst) => text,
+        Ok(text) => stopped_body(&text),
+        Err(ApiError::Cancelled) => {
+            let partial = last_partial.lock().map(|t| t.clone()).unwrap_or_default();
+            stopped_body(&partial)
+        }
         Err(error) => format!(
             "⚠️ I couldn't reach my model: {}. (Abderrahim: check my API agent \
              settings / ⚙ proxy, then mention me again.)",
@@ -1886,7 +2092,7 @@ mod tests {
         let outcome = chat_request_stream(
             &base, "mock-model", "nvapi-x1234",
             &[json!({"role": "user", "content": "hi"})],
-            None, &ProxyConfig::default(), Duration::from_secs(10),
+            None, &ProxyConfig::default(), Duration::from_secs(10), None,
             &mut |text| partials.push(text.to_string()),
         ).unwrap();
         assert_eq!(outcome.content, "Hello streamed world!");
@@ -1926,5 +2132,122 @@ mod tests {
         let conn = shared.lock().unwrap();
         let presence = db::list_presence(&conn, None, Some(general_id)).unwrap();
         assert_eq!(presence.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn model_retired_410_and_timeout_messages_are_actionable() {
+        let (base, _rx) = mock_api(410, r#"{"error":"gone"}"#);
+        let error = chat_completion(
+            &base, "openai/gpt-oss-20b", "nvapi-x1234",
+            &[json!({"role": "user", "content": "hi"})],
+            &ProxyConfig::default(),
+        ).unwrap_err();
+        assert_eq!(error, ApiError::ModelRetired);
+        let text = error.describe();
+        assert!(text.contains("retired") && text.contains("410"), "{text}");
+        assert!(text.contains("pick another model"), "{text}");
+        assert!(ApiError::Timeout.describe().contains("faster model"));
+        assert_eq!(stopped_body(""), "⏹ Stopped by Abderrahim.");
+        assert_eq!(
+            stopped_body("half an answer"),
+            "half an answer\n\n⏹ Stopped by Abderrahim."
+        );
+    }
+
+    #[test]
+    fn stop_cancels_slow_stream_promptly_keeping_partial() {
+        // Mock SSE: one chunk, then silence. Stop must return
+        // promptly (not wait out the stream) with the partial kept.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 16384];
+                let _ = stream.read(&mut buffer);
+                let first = "data: {\"choices\":[{\"delta\":{\"content\":\"Half an ans\"}}]}\n\n";
+                let _ = stream.write_all(format!(
+                    "HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\n                     Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first}\r\n",
+                    first.len()
+                ).as_bytes());
+                let _ = stream.flush();
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let mut partials: Vec<String> = Vec::new();
+        let started = Instant::now();
+        let error = chat_request_stream(
+            &format!("http://127.0.0.1:{port}/v1"), "mock-model", "nvapi-x1234",
+            &[json!({"role": "user", "content": "hi"})],
+            None, &ProxyConfig::default(), Duration::from_secs(30),
+            Some(&cancel),
+            &mut |text| {
+                partials.push(text.to_string());
+                flag.store(true, Ordering::SeqCst); // ⏹ pressed
+            },
+        ).unwrap_err();
+        assert_eq!(error, ApiError::Cancelled);
+        assert_eq!(partials, vec!["Half an ans"]);
+        assert!(started.elapsed() < Duration::from_secs(5),
+            "stop took {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn stop_cancels_in_flight_and_queued_mention() {
+        // Slow provider (headers after 1.5s): first mention works,
+        // second queues, Stop cancels both — one stopped note, and
+        // the queued mention never runs.
+        let (base, _rx) = mock_api_delayed(
+            200,
+            r#"{"choices":[{"message":{"content":"Too late!"}}]}"#,
+            Duration::from_millis(1500),
+        );
+        let shared = test_shared_db();
+        let (nova_id, general_id) = {
+            let conn = shared.lock().unwrap();
+            let project_id = db::create_project(&conn, "Demo", "").unwrap();
+            let nova = db::create_api_agent(&conn, "Nova", &base, "mock-model", "nvapi-x1234").unwrap();
+            db::add_agent_to_project(&conn, project_id, nova).unwrap();
+            let channels = db::list_channels(&conn, project_id).unwrap();
+            let general_id = channels.as_array().unwrap().iter()
+                .find(|c| c["name"] == "general").unwrap()["id"].as_i64().unwrap();
+            db::post_message(&conn, general_id, "human", "You", "@Nova first").unwrap();
+            (nova, general_id)
+        };
+        let sender = start(SharedDb::clone(&shared));
+        let mention = |body: &str| Event::Message {
+            channel_id: general_id,
+            author_type: "human".to_string(),
+            author_name: "You".to_string(),
+            body: body.to_string(),
+        };
+        sender.send(mention("@Nova first")).unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // in flight now
+        sender.send(mention("@Nova second")).unwrap(); // queued
+        std::thread::sleep(Duration::from_millis(200));
+        let (tx, rx) = channel::<bool>();
+        sender.send(Event::Cancel { agent_id: nova_id, reply: tx }).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "cancel should report work was stopped");
+
+        wait_for_body(&shared, general_id, "⏹ Stopped by Abderrahim.");
+        // Presence cleared, and the queued mention never produces
+        // a second Nova message even after the slow provider answers.
+        std::thread::sleep(Duration::from_secs(2));
+        let conn = shared.lock().unwrap();
+        let messages = db::list_messages(&conn, general_id, 0, 50).unwrap();
+        let nova_messages: Vec<&Value> = messages.as_array().unwrap().iter()
+            .filter(|m| m["author_name"] == "Nova").collect();
+        assert_eq!(nova_messages.len(), 1, "{messages}");
+        assert_eq!(
+            db::list_presence(&conn, None, Some(general_id)).unwrap()
+                .as_array().unwrap().len(),
+            0
+        );
+        // Stopping an idle agent reports false.
+        let (tx, rx) = channel::<bool>();
+        sender.send(Event::Cancel { agent_id: nova_id, reply: tx }).unwrap();
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
     }
 }

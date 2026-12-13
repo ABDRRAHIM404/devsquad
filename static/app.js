@@ -1542,6 +1542,7 @@ function renderPresence() {
             data-mention="${escapeAttr(row.agent_name)}"
             title="Mention @${escapeAttr(row.agent_name)}">${escapeHtml(row.agent_name)}</span>
           <span class="time presence-elapsed" data-started-at="${row.started_at}">${presenceElapsedText(row.started_at)}</span>
+          ${row.agent_kind === "api" ? `<button type="button" class="stop-btn" data-stop-agent="${row.agent_id}" title="Stop ${escapeAttr(row.agent_name)}" aria-label="Stop ${escapeAttr(row.agent_name)}">⏹ Stop</button>` : ""}
         </div>
         ${streaming
           ? `<div class="bubble stream-bubble"><div class="message-body">${renderBody(row.partial)}<span class="stream-cursor" aria-hidden="true"></span></div></div>`
@@ -1550,6 +1551,13 @@ function renderPresence() {
           <span class="typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
         </div>`}
       </div>`;
+    const stopButton = div.querySelector("[data-stop-agent]");
+    if (stopButton) {
+      stopButton.onclick = () => {
+        stopButton.disabled = true;
+        stopAgent(row.agent_id, row.agent_name);
+      };
+    }
     messagesBox.appendChild(div);
   }
   // No scroll steal: only follow when already near the bottom.
@@ -1857,6 +1865,17 @@ function wokenText(epochSeconds) {
   return ` · woken ${time}`;
 }
 
+// ⏹ Stop an API agent mid-reply (v0.7.1): cancels the current
+// reply and any queued mention; partial streamed text is kept.
+async function stopAgent(agentId, agentName) {
+  try {
+    const result = await api(`/api/agents/${agentId}/stop`, { method: "POST", body: "{}" });
+    showToast(result.stopped ? `⏹ Stopping ${agentName}…` : `${agentName} was not working`);
+    state.presenceSignature = "";
+    loadPresence().catch(() => {});
+  } catch (error) { showToast(error.message); }
+}
+
 async function wakeAgents(agentId = null) {
   if (!state.projectId) return showToast("Create or pick a project first.");
   const button = $("wake-squad");
@@ -1948,6 +1967,15 @@ function renderAgents() {
       </div>
       <div class="agent-actions"></div>`;
     const actions = div.querySelector(".agent-actions");
+    if (isApi && agent.thinking) {
+      const stop = document.createElement("button");
+      stop.className = "agent-icon-btn stop-btn-card";
+      stop.textContent = "⏹";
+      stop.title = `Stop ${agent.name}`;
+      stop.setAttribute("aria-label", `Stop ${agent.name}`);
+      stop.onclick = () => { stop.disabled = true; stopAgent(agent.id, agent.name); };
+      actions.appendChild(stop);
+    }
     if (agent.member) {
       const bell = document.createElement("button");
       bell.className = "agent-icon-btn wake-btn";
