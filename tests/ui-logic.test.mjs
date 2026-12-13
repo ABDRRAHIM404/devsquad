@@ -18,9 +18,9 @@ function extract(name) {
   throw new Error(`unterminated ${name}`);
 }
 const factory = new Function(
-  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n${extract("resolveTheme")}\n` +
-  "return { highlightText, quoteSelectionText, toastVariant, resolveTheme };");
-const { highlightText, quoteSelectionText, toastVariant, resolveTheme } = factory();
+  `${extract("escapeHtmlText")}\n${extract("highlightText")}\n${extract("quoteSelectionText")}\n${extract("toastVariant")}\n${extract("resolveTheme")}\n${extract("sameDay")}\n${extract("isGrouped")}\n${extract("dateLabel")}\n` +
+  "return { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel };");
+const { highlightText, quoteSelectionText, toastVariant, resolveTheme, isGrouped, dateLabel } = factory();
 
 test("highlight wraps matches and escapes HTML", () => {
   assert.equal(
@@ -84,4 +84,17 @@ test("theme resolve + tokens + svg icons + datalist (v0.8.0)", () => {
   assert.ok(!html.includes("gpt-oss-20b") && !html.includes("nemotron-3-super"));
   assert.ok(html.includes("nemotron-3.5-lightning-30b-a3b"));
   assert.ok(html.includes("minimaxai/minimax-m3.1-flash"));
+});
+
+test("grouping + date labels (v0.8.1)", () => {
+  const base = { author_name: "Nova", author_type: "agent", created_at: 1797130000 };
+  assert.equal(isGrouped(base, { ...base, created_at: base.created_at + 120 }), true);
+  assert.equal(isGrouped(base, { ...base, created_at: base.created_at + 301 }), false);
+  assert.equal(isGrouped(base, { ...base, author_name: "Astro", created_at: base.created_at + 60 }), false);
+  assert.equal(isGrouped(base, { ...base, created_at: base.created_at + 60, reply: { id: 1 } }), false);
+  assert.equal(isGrouped(null, base), false);
+  assert.equal(dateLabel(1797130000, 1797130000), "Today");
+  assert.equal(dateLabel(1797130000 - 86400, 1797130000), "Yesterday");
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  assert.ok(css.includes("max-width:760px") && css.includes(".date-separator"));
 });

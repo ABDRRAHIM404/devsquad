@@ -814,6 +814,7 @@ async function openChannel(channelId) {
   if (channel) {
     $("chat-title").textContent = `#${channel.name}`;
     $("chat-purpose").textContent = channel.purpose || "";
+    input.placeholder = `Message #${channel.name}…`;
   }
   input.disabled = false;
   $("message-form").querySelector("button[type=submit]").disabled = false;
@@ -947,6 +948,49 @@ function openReactionPicker(message, node) {
     picker.appendChild(button);
   }
   node.appendChild(picker);
+  // Edge-clamp: keep the picker inside the chat column (v0.8.1).
+  const box = messagesBox.getBoundingClientRect();
+  const rect = picker.getBoundingClientRect();
+  if (rect.right > box.right - 8) picker.style.left = "auto", picker.style.right = "8px";
+  if (rect.left < box.left + 8) picker.style.left = "8px", picker.style.right = "auto";
+  if (rect.top < box.top + 8) picker.style.bottom = "auto", picker.style.top = "calc(100% + 4px)";
+}
+
+
+// Consecutive grouping + date separators (v0.8.1)
+function sameDay(a, b) {
+  const x = new Date(a * 1000), y = new Date(b * 1000);
+  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth()
+    && x.getDate() === y.getDate();
+}
+function isGrouped(prev, message) {
+  return !!prev && prev.author_name === message.author_name
+    && prev.author_type === message.author_type
+    && sameDay(prev.created_at, message.created_at)
+    && message.created_at - prev.created_at <= 300
+    && !message.reply;
+}
+function dateLabel(epochSeconds, now = Date.now() / 1000) {
+  if (sameDay(epochSeconds, now)) return "Today";
+  if (sameDay(epochSeconds, now - 86400)) return "Yesterday";
+  return new Date(epochSeconds * 1000)
+    .toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
+}
+function decorateMessages() {
+  messagesBox.querySelectorAll(".date-separator").forEach((n) => n.remove());
+  let prev = null;
+  for (const node of messagesBox.querySelectorAll(".message")) {
+    const message = state.messagesById[node.dataset.messageId];
+    if (!message) continue;
+    if (!prev || !sameDay(prev.created_at, message.created_at)) {
+      const sep = document.createElement("div");
+      sep.className = "date-separator";
+      sep.textContent = dateLabel(message.created_at);
+      node.before(sep);
+    }
+    node.classList.toggle("grouped", isGrouped(prev, message));
+    prev = message;
+  }
 }
 
 function messageNode(message, animate) {
@@ -1274,6 +1318,7 @@ function renderMessageWindow(page) {
   } else {
     for (const message of messages) messagesBox.appendChild(messageNode(message, false));
   }
+  decorateMessages();
   updateLoadOlderButton();
   updateDetachedPill();
   renderPresence();
@@ -1308,6 +1353,7 @@ async function loadOlderMessages() {
       messagesBox.style.scrollBehavior = "";
     }
     state.hasMoreBefore = !!page.has_more_before;
+    decorateMessages();
     trimMessageWindow(false); // cap DOM; bottom trim detaches
   } catch (_) {
     // Keep the button; the next scroll/click retries.
@@ -1403,6 +1449,7 @@ async function loadMessages(force = false, ownSend = false) {
     messagesBox.appendChild(messageNode(message, true));
   }
   state.windowNewestId = fresh[fresh.length - 1].id;
+  decorateMessages();
   renderPresence(); // keep typing bubbles after the newest message
   if (wasNearBottom || ownSend) {
     trimMessageWindow(true);

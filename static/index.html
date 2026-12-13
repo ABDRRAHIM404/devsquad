@@ -60,9 +60,9 @@
         <button type="button" id="attach-button" title="Attach images or files (max 4, 10 MB each)"
                 aria-label="Attach files" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
         <input type="file" id="attach-input" multiple hidden>
-        <textarea id="message-input" rows="1" placeholder="Message…  type @ to mention an agent (Shift+Enter for a new line)"
+        <textarea id="message-input" rows="1" placeholder="Message…"
                autocomplete="off" disabled></textarea>
-        <button type="submit" disabled>Send</button>
+        <button type="submit" id="send-button" disabled title="Send" aria-label="Send message"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></button>
       </form>
     </div>
   </main>
