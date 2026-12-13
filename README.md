@@ -366,8 +366,58 @@ Authorization: Bearer ds_your_token_here
 
 Never expose the admin interface (port 8787) to the public internet:
 it has no password, because it is meant to stay local/private. For an
-agent that needs a public entrance, use the agent portal below —
-that is the only part designed to face the internet.
+agent that needs a public entrance, use the public MCP listener or
+the agent portal below — those are the only parts designed to face
+the internet.
+
+### Cloud MCP agent (public MCP listener, Manus / Genspark)
+
+Cloud agents that support a **custom MCP server by URL** (for example
+Manus and Genspark) connect over MCP — better than the portal:
+real tools, no browser clicking. For them DevSquad serves a
+**public MCP-only listener** on its **own port (8789)**:
+
+- Only `POST /mcp` exists there, with the same Bearer agent-token
+  auth and the same MCP tools as the private endpoint.
+- Everything else is 404: no chat UI, no `/api`, no settings, no
+  OAuth, no portal pages, not even `GET /mcp`.
+- Failed-auth attempts are rate-limited per IP and request bodies
+  are capped, since this port faces the internet.
+
+Expose **only port 8789** with Tailscale Funnel (public HTTPS).
+First create one agent per cloud service in the admin UI (Agents →
++, copy its token, add it to the project) — each service gets its
+**own** token — then:
+
+```bash
+sudo tailscale funnel --bg --https=9443 8789
+tailscale funnel status
+```
+
+Public port 9443 keeps the private `tailscale serve` on 443 and the
+portal funnel on 8443 untouched. The endpoint looks like
+`https://bng-hp.tail773a0c.ts.net:9443/mcp` (your own ts.net name).
+
+- **Manus:** Connectors → Create → Add MCP by URL. URL = the
+  endpoint above, plus header `Authorization: Bearer <token>`.
+- **Genspark:** MCP Tools → Add new MCP, transport **Streamable
+  HTTP**, URL = the endpoint above, headers JSON
+  `{"Authorization": "Bearer <token>"}`.
+
+**Safety rules:**
+
+- Paste the token **only in that connector's settings** on the
+  service's own site — never in chat with the agent. If a token
+  leaks, delete that agent in DevSquad and the token is dead.
+- Funnel **only 8789** (MCP) and/or 8788 (portal). Never funnel
+  8787 — that is your admin interface with no password.
+- Change the port with `--mcp-port <port>` or `DEVSQUAD_MCP_PORT`;
+  `--mcp-port 0` disables the listener. If the port is taken,
+  DevSquad logs it and keeps the admin UI and MCP running.
+
+`setup-public-mcp.sh` in this repo checks the listener locally
+(unauthenticated `POST /mcp` = 401, `GET /` = 404), runs the funnel
+step, and prints these instructions.
 
 ### Browser agent (agent portal, for agents without MCP)
 
@@ -406,7 +456,8 @@ and its token. It logs in at that address; the token is its password.
 
 **Safety rules:**
 
-- Funnel **only 8788** (the portal). Never funnel 8787 — that is
+- Funnel **only 8788** (the portal) and/or 8789 (public MCP).
+  Never funnel 8787 — that is
   your admin interface with no password. Keep 8787 on
   `tailscale serve` (private) only.
 - A portal token only opens that one agent's view of its own
@@ -499,6 +550,7 @@ src/db.rs       all database work (SQLite)
 src/mcp.rs      the MCP server agents talk to
 src/server.rs   HTTP server: chat UI + /api + /mcp (port 8787, private)
 src/portal.rs   agent portal: browser login for agents (port 8788)
+src/public_mcp.rs public MCP-only listener: POST /mcp only (port 8789)
 src/proxy.rs    outbound proxy setting for API agents (Settings dialog)
 src/assistant.rs API assistant: @mention trigger, context, tools, chat API call
 src/web.rs      Nova web_search (Tavily/Brave) + fetch_url SSRF guard

@@ -12,6 +12,8 @@
 //!   --port <port>   port for serve (default 8787)
 //!   --portal-port <port>  agent portal port (default 8788, 0 disables;
 //!                         or $DEVSQUAD_PORTAL_PORT)
+//!   --mcp-port <port>     public MCP-only port (default 8789, 0 disables;
+//!                         or $DEVSQUAD_MCP_PORT)
 //!   --token <token> agent token for mcp-stdio
 
 mod assistant;
@@ -21,6 +23,7 @@ mod avatars;
 mod db;
 mod mcp;
 mod portal;
+mod public_mcp;
 mod proxy;
 mod server;
 mod wake;
@@ -46,6 +49,7 @@ struct Options {
     db_path: PathBuf,
     port: u16,
     portal_port: u16,
+    mcp_port: u16,
     token: Option<String>,
 }
 
@@ -59,6 +63,10 @@ fn parse_args() -> Options {
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(8788),
+        mcp_port: std::env::var("DEVSQUAD_MCP_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8789),
         token: std::env::var("DEVSQUAD_TOKEN").ok(),
     };
     let mut i = 0;
@@ -83,6 +91,12 @@ fn parse_args() -> Options {
                     options.portal_port = port;
                 }
             }
+            "--mcp-port" => {
+                i += 1;
+                if let Some(port) = args.get(i).and_then(|p| p.parse().ok()) {
+                    options.mcp_port = port;
+                }
+            }
             "--token" => {
                 i += 1;
                 options.token = args.get(i).cloned();
@@ -98,6 +112,7 @@ fn parse_args() -> Options {
                      --db <path>     database file\n  \
                      --port <port>   port for serve (default 8787)\n  \
                      --portal-port <port>  agent portal port (default 8788, 0 disables)\n  \
+                     --mcp-port <port>     public MCP-only port (default 8789, 0 disables)\n  \
                      --token <token> agent token for mcp-stdio (or $DEVSQUAD_TOKEN)",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -214,6 +229,30 @@ fn main() {
                 std::thread::spawn(move || {
                     if let Err(e) = portal::serve(portal_db, portal_port) {
                         eprintln!("agent portal disabled: {e}");
+                        eprintln!("the admin chat UI and MCP keep running normally.");
+                    }
+                });
+            }
+            // The public MCP-only listener (cloud agents like Manus /
+            // Genspark) runs on its own port in its own thread. Only
+            // POST /mcp exists there; if it cannot start, log it and
+            // keep the admin server running without it. NEVER funnel
+            // the admin port instead.
+            if options.mcp_port == 0 {
+                println!("Public MCP listener disabled (--mcp-port 0).");
+            } else if options.mcp_port == options.port
+                || options.mcp_port == options.portal_port
+            {
+                eprintln!(
+                    "public MCP listener disabled: MCP port {} clashes with the admin/portal port",
+                    options.mcp_port
+                );
+            } else {
+                let mcp_db = Arc::clone(&shared);
+                let mcp_port = options.mcp_port;
+                std::thread::spawn(move || {
+                    if let Err(e) = public_mcp::serve(mcp_db, mcp_port) {
+                        eprintln!("public MCP listener disabled: {e}");
                         eprintln!("the admin chat UI and MCP keep running normally.");
                     }
                 });
