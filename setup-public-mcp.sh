@@ -48,11 +48,11 @@ else
 fi
 
 # 3. Expose ONLY the MCP-only port publicly (funnel = public HTTPS).
-# Use public port 9443 so the private tailscale serve on 443
+# Use public port 10000 so the private tailscale serve on 443
 # (admin UI + MCP for tailnet agents) and the portal funnel on
 # 8443 are left untouched.
-echo "Exposing the public MCP listener with tailscale funnel on public port 9443..."
-if sudo tailscale funnel --bg --https=9443 "$PORT"; then
+echo "Exposing the public MCP listener with tailscale funnel on public port 10000..."
+if sudo tailscale funnel --bg --https=10000 "$PORT"; then
   echo
   echo "Public MCP address:"
   tailscale funnel status || true
@@ -66,8 +66,8 @@ fi
 
 echo
 echo "== Next steps =="
-echo "Endpoint (example): https://bng-hp.tail773a0c.ts.net:9443/mcp"
-echo "Use YOUR ts.net name from the funnel status above, plus :9443/mcp."
+echo "Endpoint (example): https://bng-hp.tail773a0c.ts.net:10000/mcp"
+echo "Use YOUR ts.net name from the funnel status above, plus :10000/mcp."
 echo
 echo "1. In the DevSquad admin UI (http://127.0.0.1:8787), create one"
 echo "   agent per cloud service (for example Manus, Genspark), add each"
@@ -86,4 +86,4 @@ echo "5. Test: ask the agent to list its DevSquad projects, then post"
 echo "   hello in #general."
 echo
 echo "To turn the public entrance off again:"
-echo "  sudo tailscale funnel --https=9443 off"
+echo "  sudo tailscale funnel --https=10000 off"

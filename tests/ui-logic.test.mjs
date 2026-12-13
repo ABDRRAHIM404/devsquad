@@ -153,3 +153,23 @@ test("channel open pins to latest while layout settles (v0.8.6)", () => {
   const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
   assert.ok(css.includes("#messages.settling .message{content-visibility:visible}"));
 });
+
+test("right panel sections: agents never pushed off-screen (v0.8.8)", () => {
+  const html = readFileSync(new URL("../static/index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("../static/style.css", import.meta.url), "utf8");
+  // Two independent sections with collapsible headers + counts.
+  for (const needle of ["tasks-section", "agents-section", "toggle-tasks",
+    "toggle-agents", "task-count", "agent-count", 'aria-controls="agent-list"'])
+    assert.ok(html.includes(needle), needle);
+  // Grid row capped at viewport; each list scrolls on its own.
+  assert.ok(css.includes("#app{grid-template-rows:minmax(0,1fr)}"));
+  assert.ok(css.includes("#tasks-section{flex:1.25 1 0}"));
+  assert.ok(css.includes("#agents-section{flex:1 1 0;"));
+  assert.ok(css.includes(".panel-section.collapsed .scroll-area{display:none}"));
+  assert.ok(css.includes("#task-list,#agent-list{flex:1 1 0;min-height:0;"));
+  // Collapse wiring persists per section.
+  assert.ok(source.includes("setupPanelSection"));
+  assert.ok(source.includes("devsquad-agents-collapsed"));
+  assert.ok(source.includes('$("agent-count").textContent'));
+  assert.ok(source.includes('$("task-count").textContent'));
+});

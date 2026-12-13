@@ -67,19 +67,35 @@
     </div>
   </main>
 
-  <!-- Right: tasks and agents -->
+  <!-- Right: tasks and agents. Two independent sections, each with
+       its own scroll area, so a long task list can never push the
+       agents off-screen. Headers collapse their section. -->
   <aside id="panel" class="glass">
-    <div class="side-heading">
-      <span>Tasks</span>
-      <button id="new-task" title="New task" aria-label="New task">+</button>
-    </div>
-    <div id="task-list" class="scroll-area"></div>
+    <section id="tasks-section" class="panel-section" aria-label="Tasks">
+      <div class="side-heading panel-heading">
+        <button type="button" class="panel-toggle" id="toggle-tasks"
+                aria-expanded="true" aria-controls="task-list" title="Collapse tasks">
+          <span class="panel-chevron" aria-hidden="true">▾</span>
+          <span>Tasks</span>
+          <span class="panel-count" id="task-count"></span>
+        </button>
+        <button id="new-task" title="New task" aria-label="New task">+</button>
+      </div>
+      <div id="task-list" class="scroll-area"></div>
+    </section>
 
-    <div class="side-heading">
-      <span>Agents</span>
-      <button id="new-agent" title="New agent" aria-label="New agent">+</button>
-    </div>
-    <div id="agent-list" class="scroll-area"></div>
+    <section id="agents-section" class="panel-section" aria-label="Agents">
+      <div class="side-heading panel-heading">
+        <button type="button" class="panel-toggle" id="toggle-agents"
+                aria-expanded="true" aria-controls="agent-list" title="Collapse agents">
+          <span class="panel-chevron" aria-hidden="true">▾</span>
+          <span>Agents</span>
+          <span class="panel-count" id="agent-count"></span>
+        </button>
+        <button id="new-agent" title="New agent" aria-label="New agent">+</button>
+      </div>
+      <div id="agent-list" class="scroll-area"></div>
+    </section>
   </aside>
 </div>
 

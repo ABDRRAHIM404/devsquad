@@ -390,13 +390,13 @@ First create one agent per cloud service in the admin UI (Agents →
 **own** token — then:
 
 ```bash
-sudo tailscale funnel --bg --https=9443 8789
+sudo tailscale funnel --bg --https=10000 8789
 tailscale funnel status
 ```
 
-Public port 9443 keeps the private `tailscale serve` on 443 and the
+Public port 10000 keeps the private `tailscale serve` on 443 and the
 portal funnel on 8443 untouched. The endpoint looks like
-`https://bng-hp.tail773a0c.ts.net:9443/mcp` (your own ts.net name).
+`https://bng-hp.tail773a0c.ts.net:10000/mcp` (your own ts.net name).
 
 - **Manus:** Connectors → Create → Add MCP by URL. URL = the
   endpoint above, plus header `Authorization: Bearer <token>`.

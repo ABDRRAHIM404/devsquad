@@ -1952,6 +1952,7 @@ async function loadTasks() {
   if (signature === state.tasksSignature) return;
   state.tasksSignature = signature;
 
+  $("task-count").textContent = tasks.length ? String(tasks.length) : "";
   const list = $("task-list");
   if (tasks.length === 0) {
     list.innerHTML = '<div class="empty-note">No tasks yet.</div>';
@@ -2133,6 +2134,7 @@ function renderAgents() {
   if (signature === state.agentsSignature) return;
   state.agentsSignature = signature;
 
+  $("agent-count").textContent = agents.length ? String(agents.length) : "";
   const list = $("agent-list");
   if (agents.length === 0) {
     list.innerHTML = '<div class="empty-note">No agents yet.<br>Click + to add one.</div>';
@@ -2415,6 +2417,28 @@ $("token-copy").onclick = async () => {
   setTimeout(() => { $("token-copy").textContent = "Copy token"; }, 1500);
 };
 $("token-close").onclick = () => $("token-dialog").classList.add("hidden");
+
+// ------------------------------------------- right panel sections (v0.8.8)
+// Tasks and Agents are independent sections with their own scroll
+// areas; either header collapses its section (remembered), so a
+// long task list can never push the agents off-screen.
+function setupPanelSection(toggleId, sectionId, storageKey, label) {
+  const toggle = $(toggleId);
+  const section = $(sectionId);
+  const apply = (collapsed) => {
+    section.classList.toggle("collapsed", collapsed);
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.title = `${collapsed ? "Expand" : "Collapse"} ${label}`;
+  };
+  apply(localStorage.getItem(storageKey) === "1");
+  toggle.onclick = () => {
+    const collapsed = !section.classList.contains("collapsed");
+    apply(collapsed);
+    localStorage.setItem(storageKey, collapsed ? "1" : "0");
+  };
+}
+setupPanelSection("toggle-tasks", "tasks-section", "devsquad-tasks-collapsed", "tasks");
+setupPanelSection("toggle-agents", "agents-section", "devsquad-agents-collapsed", "agents");
 
 // ------------------------------------------------------------- drawers (small screens)
 

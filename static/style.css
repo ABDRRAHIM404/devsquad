@@ -1617,3 +1617,42 @@ button.avatar{border:none;padding:0;cursor:pointer;font:inherit}
    messages use real heights instead of content-visibility
    estimates, so scrollHeight is true and latest stays in view. */
 #messages.settling .message{content-visibility:visible}
+
+/* v0.8.8 right panel rework (screenshot 13 Dec: task cards filled
+   the column, AGENTS header cut off at the bottom).
+   Root cause: the app grid row sized to content, so a long task
+   list stretched the panel past the viewport. Now the row is
+   capped at the viewport and the panel is two independent
+   sections — tasks and agents each scroll on their own, headers
+   always reachable, either section collapsible. */
+#app{grid-template-rows:minmax(0,1fr)}
+#panel{display:flex;flex-direction:column;overflow:hidden;min-height:0;padding:6px 10px 10px}
+.panel-section{display:flex;flex-direction:column;min-height:0;min-width:0}
+#tasks-section{flex:1.25 1 0}
+#agents-section{flex:1 1 0;border-top:1px solid var(--border);margin-top:4px}
+.panel-section.collapsed{flex:0 0 auto}
+.panel-section.collapsed .scroll-area{display:none}
+.panel-heading{flex:none;padding:10px 4px 6px;gap:6px}
+.panel-toggle{display:flex;align-items:center;gap:6px;flex:1;min-width:0;
+  width:auto;height:auto;border-radius:8px;padding:4px 6px;margin-left:-6px;
+  background:transparent;border:1px solid transparent;color:var(--text-2);
+  font:inherit;text-transform:uppercase;letter-spacing:.09em;cursor:pointer;text-align:left}
+.panel-toggle:hover{background:var(--surface-2);color:var(--text)}
+.panel-chevron{font-size:11px;line-height:1;color:var(--accent)}
+.panel-section.collapsed .panel-chevron{transform:rotate(-90deg)}
+.panel-count{color:var(--accent);background:var(--accent-soft);border-radius:99px;
+  padding:0 7px;font-size:11px;font-weight:700;letter-spacing:0;text-transform:none}
+.panel-count:empty{display:none}
+#task-list,#agent-list{flex:1 1 0;min-height:0;max-height:none;overflow-y:auto;
+  padding-right:2px;overscroll-behavior:contain}
+/* Compact task cards: less padding, long text scrolls inside the
+   card instead of stretching the column. */
+.task{padding:9px 11px;margin-bottom:8px;border-radius:14px}
+.task .task-meta{margin-top:3px}
+.task .task-actions{margin-top:7px}
+.task .submission{max-height:110px;overflow-y:auto;overscroll-behavior:contain}
+.agent{margin-bottom:4px}
+#agent-list .empty-note,#task-list .empty-note{margin:16px 8px}
+@media (hover:none),(max-width:640px){
+  .panel-toggle{min-height:40px}
+}
