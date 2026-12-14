@@ -26,6 +26,7 @@ mod portal;
 mod public_mcp;
 mod proxy;
 mod server;
+mod tailscale;
 mod wake;
 mod web;
 

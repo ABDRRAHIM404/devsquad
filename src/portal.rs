@@ -2014,6 +2014,8 @@ mod tests {
             ("POST", "/api/settings/wake/test"),
             ("POST", "/api/settings/gmail/connect"),
             ("POST", "/api/settings/gmail/disconnect"),
+            ("GET", "/api/settings/tailscale"),
+            ("POST", "/api/settings/tailscale/start"),
             ("GET", "/oauth/gmail/callback?code=x&state=y"),
             ("POST", "/api/projects/1/wake"),
             ("POST", "/api/agents/test"),

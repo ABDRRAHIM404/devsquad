@@ -308,6 +308,8 @@ mod tests {
             (Method::Post, "/api/projects"),
             (Method::Get, "/api/settings"),
             (Method::Post, "/api/settings"),
+            (Method::Get, "/api/settings/tailscale"),
+            (Method::Post, "/api/settings/tailscale/start"),
             (Method::Get, "/oauth/gmail/callback"),
             (Method::Get, "/style.css"),
             (Method::Get, "/app.js"),

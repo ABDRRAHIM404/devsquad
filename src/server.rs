@@ -6,7 +6,7 @@
 //! It binds to 127.0.0.1 only, so nothing on the network can reach it
 //! unless the owner exposes it on purpose (for example with Tailscale).
 
-use crate::{assistant, attachments, avatars, db, mcp, proxy, wake};
+use crate::{assistant, attachments, avatars, db, mcp, proxy, tailscale, wake};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -475,6 +475,31 @@ fn route(
         };
         let result = proxy::test_connection(&config.host, config.port);
         return json_ok(result.to_json(&config.host, config.port));
+    }
+
+    // Tailscale status + start (admin only, v0.8.15). Fixed
+    // commands only, hard timeouts, no sudo, no user input; runs
+    // before the request-wide DB lock so a slow `tailscale up`
+    // cannot stall chat polling. These routes exist only on this
+    // loopback admin server: the portal and public MCP listeners
+    // return 404 for them (covered by their route tests).
+    // The owner's saved Settings proxy choice is applied to the
+    // Tailscale commands too (same proxy he chose for DevSquad).
+    if (matches!(method, Method::Get) && segments == ["api", "settings", "tailscale"])
+        || (matches!(method, Method::Post)
+            && segments == ["api", "settings", "tailscale", "start"])
+    {
+        let config = {
+            let conn = match db.lock() {
+                Ok(conn) => conn,
+                Err(_) => return json_err(500, "database lock poisoned"),
+            };
+            db::get_proxy_config(&conn).unwrap_or_default()
+        };
+        if matches!(method, Method::Get) {
+            return json_ok(tailscale::status(&config).to_json());
+        }
+        return json_ok(tailscale::start(&config));
     }
 
     // API agent connection test (admin only). Like the proxy test,

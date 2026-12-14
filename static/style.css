@@ -737,6 +737,8 @@ button { transition: transform 0.12s ease, background 0.18s ease, color 0.18s ea
   background: rgba(244,63,94,0.16);
   color: #fecdd3;
 }
+.settings-result pre { white-space: pre-wrap; word-break: break-word; margin: 8px 0 0; font-size: 12px; }
+.settings-result a { color: inherit; font-weight: 700; }
 .settings-actions { align-items: center; }
 .settings-spacer { flex: 1; }
 #settings-save {

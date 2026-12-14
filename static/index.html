@@ -251,6 +251,28 @@
       outbound calls only — Tailscale has its own separate proxy setting
       (setup-devsquad.sh), unchanged by this choice.</p>
 
+    <div class="settings-label">Tailscale</div>
+    <div class="settings-hint" style="margin-bottom:10px">The road Instinct and Astro
+      use to reach DevSquad. After a PC restart it can be stopped or stuck starting.</div>
+    <div id="settings-tailscale-status" class="settings-status">Not checked yet</div>
+    <div class="settings-inline-actions">
+      <button type="button" id="settings-tailscale-start">Start Tailscale</button>
+      <button type="button" id="settings-tailscale-check">Check status</button>
+    </div>
+    <div id="settings-tailscale-result" class="settings-result hidden" role="status"></div>
+    <p class="modal-note"><b>Start Tailscale</b> runs <b>tailscale up</b> for you
+      (and tries starting the service without sudo if it is down), using the
+      <b>same proxy choice as above</b>: Use proxy passes your saved proxy
+      address, No proxy — direct clears it. Honest limit: the tailscaled
+      service reads its own proxy from <b>/etc/default/tailscaled</b> when it
+      starts, so the button checks that file against your choice and warns
+      here if they disagree. It does not
+      change Tailscale's proxy file: at home the proxy lines in
+      <b>/etc/default/tailscaled</b> stay uncommented, outside home they stay
+      commented, and tailscaled needs a restart after switching
+      (<b>sudo systemctl restart tailscaled</b>). If status says starting /
+      NoState, wait a few seconds and press <b>Check status</b>.</p>
+
     <h3 class="settings-subtitle"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg> Wake email</h3>
     <div class="wake-transport-row" role="radiogroup" aria-label="Wake email transport">
       <label class="wake-transport">

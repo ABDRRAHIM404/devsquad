@@ -561,7 +561,9 @@ $("open-settings").onclick = async () => {
     showToast(`Could not load settings: ${error.message}`, "error");
     return;
   }
+  $("settings-tailscale-result").classList.add("hidden");
   $("settings-dialog").classList.remove("hidden");
+  checkTailscale();
   if (proxyMode() === "proxy") $("settings-proxy-host").focus();
 };
 
@@ -574,6 +576,83 @@ document.addEventListener("keydown", (event) => {
     closeSettings();
   }
 });
+
+// Tailscale status + start (v0.8.15). Fixed commands server-side;
+// this only displays the honest result, including a login link
+// when Tailscale needs the owner to approve.
+function renderTailscaleStatus(status) {
+  const box = $("settings-tailscale-status");
+  if (!status) {
+    box.textContent = "Not checked yet";
+    box.classList.remove("connected");
+    return;
+  }
+  const parts = [status.running ? "✅" : "⚠️", status.message || status.state];
+  if (status.dns_name) parts.push(status.dns_name);
+  if (status.funnel_ports && status.funnel_ports.length) {
+    parts.push(`funnel ports ${status.funnel_ports.join(", ")}`);
+  }
+  if (status.proxy_mode) parts.push(`proxy: ${status.proxy_mode}`);
+  if (status.proxy_warning) parts.push(`⚠️ ${status.proxy_warning}`);
+  box.textContent = parts.join(" · ");
+  box.classList.toggle("connected", !!status.running);
+}
+
+function showTailscaleResult(result) {
+  const box = $("settings-tailscale-result");
+  box.textContent = "";
+  const line = document.createElement("div");
+  line.textContent = `${result.ok ? "✅" : "❌"} ${result.message}`;
+  box.appendChild(line);
+  if (result.login_url) {
+    const link = document.createElement("a");
+    link.href = result.login_url;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.textContent = "Open Tailscale login";
+    box.appendChild(link);
+  }
+  if (result.detail) {
+    const detail = document.createElement("pre");
+    detail.textContent = result.detail;
+    box.appendChild(detail);
+  }
+  box.classList.remove("hidden");
+  box.classList.toggle("bad", !result.ok);
+}
+
+async function checkTailscale() {
+  const button = $("settings-tailscale-check");
+  button.disabled = true;
+  try {
+    renderTailscaleStatus(await api("/api/settings/tailscale"));
+  } catch (error) {
+    renderTailscaleStatus({ running: false, message: `Could not check: ${error.message}` });
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("settings-tailscale-check").onclick = checkTailscale;
+
+$("settings-tailscale-start").onclick = async () => {
+  const button = $("settings-tailscale-start");
+  button.disabled = true;
+  button.textContent = "Starting…";
+  try {
+    const result = await api("/api/settings/tailscale/start", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    showTailscaleResult(result);
+    renderTailscaleStatus(result.status);
+  } catch (error) {
+    showTailscaleResult({ ok: false, message: error.message, detail: "" });
+  } finally {
+    button.disabled = false;
+    button.textContent = "Start Tailscale";
+  }
+};
 
 $("settings-test").onclick = async () => {
   const button = $("settings-test");
