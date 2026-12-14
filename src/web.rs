@@ -127,16 +127,7 @@ pub struct SearchHit {
 }
 
 fn http_agent(proxy: &ProxyConfig, timeout: Duration, redirects: u32) -> Result<ureq::Agent, String> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(15))
-        .timeout(timeout)
-        .redirects(redirects);
-    if let Some(url) = proxy.proxy_url() {
-        let parsed = ureq::Proxy::new(&url)
-            .map_err(|_| "proxy setting is invalid — check ⚙ Settings".to_string())?;
-        builder = builder.proxy(parsed);
-    }
-    Ok(builder.build())
+    proxy.http_agent(Duration::from_secs(15), timeout, redirects)
 }
 
 fn map_error(error: ureq::Error, proxy_enabled: bool, what: &str) -> String {
@@ -151,9 +142,9 @@ fn map_error(error: ureq::Error, proxy_enabled: bool, what: &str) -> String {
             if message.contains("timed out") || message.contains("timeout") {
                 format!("{what} took too long (timeout)")
             } else if proxy_enabled {
-                format!("could not reach {what} through the proxy — check ⚙ Settings (EveryProxy IP/port, or turn the proxy off outside home)")
+                format!("could not reach {what} through the proxy — check ⚙ Settings (EveryProxy IP/port, or switch to No proxy — direct outside home)")
             } else {
-                format!("could not reach {what} (network) — is the PC online?")
+                format!("could not reach {what} on the direct connection (no proxy) — is the PC online? At home, switch ⚙ Settings to Use proxy (EveryProxy)")
             }
         }
     }

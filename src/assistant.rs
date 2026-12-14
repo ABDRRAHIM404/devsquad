@@ -348,11 +348,13 @@ impl ApiError {
             }
             ApiError::Proxy => {
                 "could not reach the API through the proxy — check ⚙ Settings \
-                 (EveryProxy IP/port, or turn the proxy off outside home)"
+                 (EveryProxy IP/port, or switch to No proxy — direct outside home)"
                     .into()
             }
             ApiError::Network => {
-                "could not reach the API (network) — is the PC online?".into()
+                "could not reach the API on the direct connection (no proxy) — \
+                 is the PC online? At home, switch ⚙ Settings to Use proxy (EveryProxy)"
+                    .into()
             }
             ApiError::BadResponse => "the API sent an answer I could not read".into(),
             ApiError::Provider(message) => {
@@ -368,14 +370,10 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
 }
 
 fn http_agent(proxy: &ProxyConfig, timeout: Duration) -> Result<ureq::Agent, ApiError> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout(timeout);
-    if let Some(url) = proxy.proxy_url() {
-        let parsed = ureq::Proxy::new(&url).map_err(|_| ApiError::Proxy)?;
-        builder = builder.proxy(parsed);
-    }
-    Ok(builder.build())
+    // Central builder: Settings mode only, env proxy never applies.
+    proxy
+        .http_agent(Duration::from_secs(20), timeout, 5)
+        .map_err(|_| ApiError::Proxy)
 }
 
 fn map_ureq_error(error: ureq::Error, proxy_enabled: bool) -> ApiError {

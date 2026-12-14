@@ -367,10 +367,12 @@ impl WakeError {
     pub fn describe(&self) -> String {
         match self {
             WakeError::Proxy => "could not tunnel through the proxy — check ⚙ Settings \
-                 (EveryProxy IP/port, or turn the proxy off outside home)"
+                 (EveryProxy IP/port, or switch to No proxy — direct outside home)"
                 .into(),
             WakeError::Connect => {
-                "could not connect to the SMTP server — is the PC online?".into()
+                "could not connect on the direct connection (no proxy) — \
+                 is the PC online? At home, switch ⚙ Settings to Use proxy (EveryProxy)"
+                    .into()
             }
             WakeError::Tls => "TLS (STARTTLS) failed with the SMTP server".into(),
             WakeError::Auth => "SMTP login was rejected — for Gmail use an App Password \
@@ -517,14 +519,9 @@ pub fn gmail_authorization_url(config: &GmailConfig, redirect_uri: &str, state: 
 }
 
 fn gmail_http_agent(proxy: &ProxyConfig) -> Result<ureq::Agent, WakeError> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout(Duration::from_secs(45));
-    if let Some(url) = proxy.proxy_url() {
-        let parsed = ureq::Proxy::new(&url).map_err(|_| WakeError::Proxy)?;
-        builder = builder.proxy(parsed);
-    }
-    Ok(builder.build())
+    proxy
+        .http_agent(Duration::from_secs(20), Duration::from_secs(45), 5)
+        .map_err(|_| WakeError::Proxy)
 }
 
 fn gmail_error(error: ureq::Error, proxy_enabled: bool) -> WakeError {

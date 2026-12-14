@@ -310,10 +310,17 @@ fn proxy_config_from_body(
     fallback: &proxy::ProxyConfig,
 ) -> Result<proxy::ProxyConfig, String> {
     let source = body.get("proxy").unwrap_or(body);
-    let enabled = match source.get("enabled") {
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err("proxy enabled must be true or false".into()),
-        None => fallback.enabled,
+    // Explicit mode ("proxy" | "direct", v0.8.14) wins when sent;
+    // the older enabled boolean still works for compatibility.
+    let enabled = match source.get("mode") {
+        Some(Value::String(mode)) if mode == "proxy" => true,
+        Some(Value::String(mode)) if mode == "direct" => false,
+        Some(_) => return Err("proxy mode must be \"proxy\" or \"direct\"".into()),
+        None => match source.get("enabled") {
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err("proxy enabled must be true or false".into()),
+            None => fallback.enabled,
+        },
     };
     let host = match source.get("host") {
         Some(Value::String(s)) => s.clone(),
@@ -449,6 +456,13 @@ fn route(
             Ok(config) => config,
             Err(e) => return json_err(400, &e),
         };
+        // No-proxy mode: test the direct connection itself.
+        if config.is_direct() {
+            let result = proxy::test_direct();
+            let mut value = result.to_json("", 0);
+            value["mode"] = json!("direct");
+            return json_ok(value);
+        }
         // A test needs a host even when the proxy is off, so validate
         // as if enabled (this also rejects URLs/credentials clearly).
         let config = proxy::ProxyConfig {
@@ -1415,6 +1429,34 @@ mod tests {
         assert!(APP_JS.contains("before_id="));
         assert!(APP_JS.contains("around_id="));
         assert!(STYLE_CSS.contains(".load-older"));
+    }
+
+    #[test]
+    fn proxy_mode_direct_and_proxy_parse_and_ui_ships() {
+        let saved = proxy::ProxyConfig {
+            enabled: true,
+            host: "192.168.1.101".into(),
+            port: 8080,
+        };
+        // Explicit no-proxy mode; saved address is preserved.
+        let direct = proxy_config_from_body(
+            &json!({"proxy": {"mode": "direct"}}),
+            &saved,
+        )
+        .unwrap();
+        assert!(direct.is_direct());
+        assert_eq!(direct.host, "192.168.1.101");
+        assert_eq!(direct.proxy_url(), None);
+        // Back to proxy mode; legacy enabled boolean still works.
+        let back = proxy_config_from_body(&json!({"mode": "proxy"}), &direct).unwrap();
+        assert_eq!(back.proxy_url().as_deref(), Some("http://192.168.1.101:8080"));
+        let legacy = proxy_config_from_body(&json!({"enabled": false}), &saved).unwrap();
+        assert!(legacy.is_direct());
+        assert!(proxy_config_from_body(&json!({"mode": "auto"}), &saved).is_err());
+        // Settings UI carries both choices.
+        assert!(INDEX_HTML.contains("No proxy — direct"));
+        assert!(INDEX_HTML.contains("Use proxy"));
+        assert!(APP_JS.contains("proxyMode()"));
     }
 
     #[test]

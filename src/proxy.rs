@@ -1,4 +1,5 @@
-//! Outbound proxy configuration (v0.3.6).
+//! Outbound proxy configuration (v0.3.6; explicit no-proxy mode
+//! v0.8.14).
 //!
 //! DevSquad itself only listens locally, but future API agents (for
 //! example a free NVIDIA NIM agent) will make outbound HTTPS calls
@@ -74,6 +75,43 @@ impl ProxyConfig {
     /// off (direct connection). This is what the future API agent
     /// will read before every outbound call, so changing the setting
     /// takes effect immediately.
+    /// Connection mode as the Settings UI shows it: `"proxy"` at
+    /// home through EveryProxy, `"direct"` (no proxy) outside home
+    /// on normal Wi-Fi. Derived from `enabled` so existing saved
+    /// settings keep their exact meaning.
+    pub fn mode(&self) -> &'static str {
+        if self.enabled { "proxy" } else { "direct" }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        !self.enabled
+    }
+
+    /// The one HTTP agent builder every outbound caller uses
+    /// (Nova, Gmail wake, web search, fetch_url). Settings is the
+    /// single source of truth: `try_proxy_from_env(false)` means
+    /// HTTP_PROXY/HTTPS_PROXY in the environment can never silently
+    /// override the chosen mode — direct really is direct, and
+    /// proxy mode uses exactly the saved EveryProxy address.
+    pub fn http_agent(
+        &self,
+        connect_timeout: Duration,
+        timeout: Duration,
+        redirects: u32,
+    ) -> Result<ureq::Agent, String> {
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout_connect(connect_timeout)
+            .timeout(timeout)
+            .redirects(redirects)
+            .try_proxy_from_env(false);
+        if let Some(url) = self.proxy_url() {
+            let parsed = ureq::Proxy::new(&url)
+                .map_err(|_| "proxy setting is invalid — check ⚙ Settings".to_string())?;
+            builder = builder.proxy(parsed);
+        }
+        Ok(builder.build())
+    }
+
     pub fn proxy_url(&self) -> Option<String> {
         if self.enabled && !self.host.is_empty() {
             Some(format!("http://{}:{}", self.host, self.port))
@@ -95,12 +133,20 @@ impl ProxyConfig {
                 ("HTTPS_PROXY".to_string(), url),
                 ("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string()),
             ],
-            None => Vec::new(),
+            // Direct mode: explicitly clear any inherited proxy
+            // variables so a child process cannot pick one up.
+            None => vec![
+                ("HTTP_PROXY".to_string(), String::new()),
+                ("HTTPS_PROXY".to_string(), String::new()),
+                ("ALL_PROXY".to_string(), String::new()),
+                ("NO_PROXY".to_string(), "*".to_string()),
+            ],
         }
     }
 
     pub fn to_json(&self) -> Value {
         json!({
+            "mode": self.mode(),
             "enabled": self.enabled,
             "host": self.host,
             "port": self.port,
@@ -230,6 +276,45 @@ pub fn test_connection(host: &str, port: u16) -> ProxyTest {
     ))
 }
 
+/// Direct-mode reachability test: one HTTPS request with no proxy
+/// at all, proving normal Wi-Fi internet works. Used by the
+/// Settings "Test direct connection" button.
+pub fn test_direct() -> ProxyTest {
+    let started = Instant::now();
+    let config = ProxyConfig::default(); // direct
+    let agent = match config.http_agent(TEST_TIMEOUT, Duration::from_secs(10), 5) {
+        Ok(agent) => agent,
+        Err(e) => {
+            return ProxyTest {
+                reachable: false,
+                ms: started.elapsed().as_millis(),
+                message: e,
+            }
+        }
+    };
+    match agent.get("https://example.com/").call() {
+        Ok(response) => {
+            let ms = started.elapsed().as_millis();
+            ProxyTest {
+                reachable: true,
+                ms,
+                message: format!(
+                    "direct connection works — no proxy (HTTP {}, {ms} ms)",
+                    response.status()
+                ),
+            }
+        }
+        Err(e) => ProxyTest {
+            reachable: false,
+            ms: started.elapsed().as_millis(),
+            message: format!(
+                "direct connection failed — is the PC online on this network? \
+                 At home switch Settings to Use proxy (EveryProxy). ({e})"
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,7 +335,12 @@ mod tests {
         assert_eq!(config.host, "");
         assert_eq!(config.port, 8080);
         assert_eq!(config.proxy_url(), None);
-        assert!(config.proxy_env().is_empty());
+        assert_eq!(config.mode(), "direct");
+        assert!(config.is_direct());
+        // Direct mode clears inherited proxy variables.
+        let env = config.proxy_env();
+        assert!(env.contains(&("HTTPS_PROXY".to_string(), String::new())));
+        assert!(env.contains(&("NO_PROXY".to_string(), "*".to_string())));
     }
 
     #[test]
@@ -268,9 +358,14 @@ mod tests {
         assert!(env
             .iter()
             .any(|(k, v)| k == "NO_PROXY" && v.contains("127.0.0.1")));
-        // Off means direct, even with a host saved for later.
+        assert_eq!(config.mode(), "proxy");
+        // Off means direct, even with a host saved for later; the
+        // saved host/port survive the switch back and forth.
         let off = cfg(false, "192.168.1.101", 8080).validated().unwrap();
         assert_eq!(off.proxy_url(), None);
+        assert_eq!(off.mode(), "direct");
+        assert_eq!(off.host, "192.168.1.101");
+        assert_eq!(off.port, 8080);
     }
 
     #[test]
@@ -313,6 +408,47 @@ mod tests {
         assert!(parse_port(Some(&json!(65536))).is_err());
         assert!(parse_port(Some(&json!("abc"))).is_err());
         assert!(parse_port(None).is_err());
+    }
+
+    #[test]
+    fn direct_agent_ignores_env_proxy_and_proxy_mode_uses_saved() {
+        // Behavioural seam: with a dead proxy in the environment,
+        // a direct agent still reaches a local server, while a
+        // proxy-mode agent pointed at the dead proxy cannot.
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        });
+        let keys = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in keys {
+            std::env::set_var(k, "http://127.0.0.1:9"); // dead proxy
+        }
+        let direct = cfg(false, "192.168.1.101", 8080)
+            .http_agent(Duration::from_secs(3), Duration::from_secs(5), 0)
+            .unwrap();
+        let ok = direct.get(&format!("http://127.0.0.1:{port}/")).call();
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert!(ok.is_ok(), "direct agent must ignore env proxy: {ok:?}");
+        server.join().unwrap();
+
+        let proxied = cfg(true, "127.0.0.1", 9)
+            .http_agent(Duration::from_secs(2), Duration::from_secs(3), 0)
+            .unwrap();
+        assert!(proxied.get(&format!("http://127.0.0.1:{port}/")).call().is_err());
     }
 
     #[test]

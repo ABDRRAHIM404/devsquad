@@ -215,18 +215,21 @@
       </select>
     </div>
 
-    <div class="settings-row">
-      <div>
-        <div class="settings-label">Use proxy</div>
-        <div class="settings-hint">For DevSquad's outbound calls (API agents)</div>
-      </div>
-      <label class="switch">
-        <input id="settings-proxy-enabled" type="checkbox">
-        <span class="switch-track" aria-hidden="true"></span>
+    <div class="settings-label">Connection</div>
+    <div class="settings-hint" style="margin-bottom:10px">For DevSquad's outbound calls
+      (Nova, wake email, web search). Applies immediately, no restart.</div>
+    <div class="wake-transport-row" role="radiogroup" aria-label="Connection mode">
+      <label class="wake-transport">
+        <input type="radio" name="proxy-mode" value="proxy">
+        <span><b>Use proxy</b><small>At home — through EveryProxy on your phone</small></span>
+      </label>
+      <label class="wake-transport">
+        <input type="radio" name="proxy-mode" value="direct">
+        <span><b>No proxy — direct</b><small>Outside home — normal Wi-Fi, no proxy at all</small></span>
       </label>
     </div>
 
-    <div class="settings-fields">
+    <div class="settings-fields" id="settings-proxy-fields">
       <div class="modal-field settings-host">
         <label for="settings-proxy-host">Proxy IP / host</label>
         <input id="settings-proxy-host" type="text" placeholder="192.168.1.101"
@@ -239,11 +242,14 @@
       </div>
     </div>
 
-    <p class="modal-note">At home, use the EveryProxy address from your phone
-      (for example <b>192.168.1.101</b> port <b>8080</b>). When the phone's IP
-      changes, update it here. Turn the proxy off outside home.
-      This controls DevSquad's own outbound calls only — Tailscale has its
-      own separate proxy setting.</p>
+    <p class="modal-note">At home, choose <b>Use proxy</b> with the EveryProxy
+      address from your phone (for example <b>192.168.1.101</b> port <b>8080</b>);
+      when the phone's IP changes, update it here. Outside home, choose
+      <b>No proxy — direct</b>: DevSquad connects straight to the internet and
+      ignores any proxy, including system proxy variables. Your saved proxy
+      address is kept for when you come home. This controls DevSquad's own
+      outbound calls only — Tailscale has its own separate proxy setting
+      (setup-devsquad.sh), unchanged by this choice.</p>
 
     <h3 class="settings-subtitle"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg> Wake email</h3>
     <div class="wake-transport-row" role="radiogroup" aria-label="Wake email transport">

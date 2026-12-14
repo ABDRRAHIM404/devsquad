@@ -373,9 +373,23 @@ document.addEventListener("keydown", (event) => {
 // recommended because EveryProxy/carrier blocks SMTP ports at
 // home; SMTP remains a fallback. The dialog is outside every
 // polled list, so polling never touches it while it is open.
+function proxyMode() {
+  return document.querySelector('input[name="proxy-mode"]:checked')?.value || "direct";
+}
+
+function syncProxyModeFields() {
+  const direct = proxyMode() === "direct";
+  for (const id of ["settings-proxy-host", "settings-proxy-port"]) {
+    $(id).disabled = direct;
+  }
+  $("settings-proxy-fields").style.opacity = direct ? "0.45" : "";
+  $("settings-test").textContent = direct ? "Test direct connection" : "Test proxy";
+}
+
 function settingsValues() {
   return {
-    enabled: $("settings-proxy-enabled").checked,
+    mode: proxyMode(),
+    enabled: proxyMode() === "proxy",
     host: $("settings-proxy-host").value.trim(),
     port: Number($("settings-proxy-port").value) || 8080,
   };
@@ -480,9 +494,13 @@ function renderGmailStatus(gmail = {}) {
 }
 
 function fillSettings(settings) {
-  $("settings-proxy-enabled").checked = !!settings.proxy.enabled;
+  const mode = settings.proxy.mode || (settings.proxy.enabled ? "proxy" : "direct");
+  for (const radio of document.querySelectorAll('input[name="proxy-mode"]')) {
+    radio.checked = radio.value === mode;
+  }
   $("settings-proxy-host").value = settings.proxy.host || "";
   $("settings-proxy-port").value = settings.proxy.port || 8080;
+  syncProxyModeFields();
   const autoWake = settings.auto_wake || {};
   $("settings-auto-wake-enabled").checked = autoWake.enabled !== false;
   $("settings-auto-wake-debounce").value = autoWake.debounce_seconds ?? 10;
@@ -526,6 +544,9 @@ function closeSettings() {
 for (const radio of document.querySelectorAll('input[name="wake-transport"]')) {
   radio.onchange = syncWakeTransportFields;
 }
+for (const radio of document.querySelectorAll('input[name="proxy-mode"]')) {
+  radio.onchange = syncProxyModeFields;
+}
 for (const radio of document.querySelectorAll('input[name="web-search-provider"]')) {
   radio.onchange = syncWebSearchFields;
 }
@@ -541,7 +562,7 @@ $("open-settings").onclick = async () => {
     return;
   }
   $("settings-dialog").classList.remove("hidden");
-  $("settings-proxy-host").focus();
+  if (proxyMode() === "proxy") $("settings-proxy-host").focus();
 };
 
 $("settings-cancel").onclick = closeSettings;
@@ -693,9 +714,9 @@ $("settings-form").onsubmit = async (event) => {
       : settings.smtp?.configured;
     showToast(ready
       ? "Settings saved — wake email ready 🔔"
-      : settings.proxy.enabled
-        ? `Proxy on: ${settings.proxy_url}`
-        : "Settings saved — proxy off, direct connection", "success");
+      : settings.proxy.mode === "proxy" || settings.proxy.enabled
+        ? `Settings saved — using proxy ${settings.proxy_url}`
+        : "Settings saved — no proxy, direct connection", "success");
   } catch (error) {
     showSettingsResult(`❌ ${error.message}`, false);
   } finally {
